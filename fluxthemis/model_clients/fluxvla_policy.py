@@ -265,6 +265,7 @@ class FluxVLAPolicyClient(BasePolicyClient):
         payload = dict(images)
         payload.update(state)
         payload['task_description'] = prompt
+        payload.update(self._extra_request_fields())
         if self._history_enabled:
             steps = _select_history_steps(self._frames, self._step,
                                           self.num_history_frames,
@@ -310,6 +311,9 @@ class FluxVLAPolicyClient(BasePolicyClient):
             unnorm_key=unnorm_key,
         )
         return header, encode_frame(payload)
+
+    def _extra_request_fields(self) -> Mapping[str, Any]:
+        return {}
 
     def _validate_response(
             self, header: Mapping[str, Any], payload: bytes,

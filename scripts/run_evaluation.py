@@ -350,8 +350,9 @@ def run_config(config,
                 local=settings['local'],
                 simulator_workers=settings['simulator_workers'])
             snapshot = output / 'config_snapshot.py'
-            if is_robolab:
-                environment = settings['config'].themis.evaluation.environment
+            environment = settings['config'].themis.evaluation.environment
+            if is_robolab or (kind == 'HandsOnEnvironment'
+                              and not environment.get('output_dir')):
                 environment.output_dir = str(output / 'native')
             settings['config'].dump(str(snapshot))
             plan['local']['frozen_config'] = str(snapshot)

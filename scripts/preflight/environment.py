@@ -27,6 +27,10 @@ def check_environment(config_path):
         root = os.environ.get('ROBOTWIN_ROOT') or environment['robotwin_root']
         identity = check_robotwin(root, environment.get('task_suite', 'all'))
         assets = identity.pop('asset_roots')
+    elif kind == 'HandsOnEnvironment':
+        from .handson import check_environment as check_handson
+        identity = check_handson()
+        assets = identity.pop('asset_roots')
     elif kind == 'RoboLabEnvironment':
         from .robolab import check_environment as check_robolab
         root = os.environ.get('ROBOLAB_ROOT') or environment.get(

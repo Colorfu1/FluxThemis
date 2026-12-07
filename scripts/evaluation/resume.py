@@ -67,6 +67,8 @@ def evaluation_settings(cfg):
     evaluation.setdefault('task_ids', None)
     evaluation['environment'].pop('robodojo_root', None)
     evaluation['environment'].pop('robotwin_root', None)
+    if evaluation['environment'].get('type') == 'HandsOnEnvironment':
+        evaluation['environment'].pop('output_dir', None)
     for key in ('run_name', 'video_dir', 'save_videos', 'resume_path'):
         evaluation.pop(key, None)
     evaluation['reporter'].pop('event_log', None)
@@ -208,7 +210,16 @@ def prepare_resume(source, settings):
                 elapsed_execution_s=bundle['elapsed_execution_s']),
             lineage=[*original.get('lineage', []),
                      str(source)])
-        shutil.copyfile(snapshot, output / 'config_snapshot.py')
+        current_env = settings['config'].themis.evaluation.environment
+        destination = output / 'config_snapshot.py'
+        if (current_env.type == 'HandsOnEnvironment'
+                and current_env.get('output_dir')):
+            frozen.themis.evaluation.environment.output_dir = (
+                current_env.output_dir)
+            frozen.dump(str(destination))
+            manifest['config_sha256'] = file_hash(destination)
+        else:
+            shutil.copyfile(snapshot, destination)
         plan['local']['frozen_config'] = str(output / 'config_snapshot.py')
         recovery.atomic_json(output / 'recovery_manifest.json', manifest)
         recovery.atomic_json(output / 'resume_input.json', bundle)

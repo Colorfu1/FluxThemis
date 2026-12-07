@@ -1,0 +1,86 @@
+# HandsOn Evaluation
+
+FluxThemis runs the official `handson-eval-v1` `multi_task` benchmark over a
+running FluxVLA ZMQ policy service through the unified
+`scripts/run_evaluation.sh` launcher. Model selection, checkpoint loading,
+normalization, and ZMQ serving remain on the FluxVLA side.
+
+## 1. Prerequisites and installation
+
+Prepare a dedicated Linux Python 3.11 environment with Isaac Sim 5.1.0.0,
+Isaac Lab v2.3.2 (`isaaclab==0.54.2`), `ffmpeg`, an RTX-capable NVIDIA GPU,
+and the host driver's OptiX denoiser weights at `/usr/share/nvidia/nvoptix.bin`.
+
+Install a compatible HandsOn checkout and FluxThemis into the simulator
+environment with [scripts/install_handson.sh](../scripts/install_handson.sh):
+
+```bash
+export HANDSON_PYTHON=/path/to/isaacsim-py311/bin/python
+export HANDSON_ROOT=/path/to/HandsOn
+bash scripts/install_handson.sh
+```
+
+See the upstream HandsOn installation documentation for NVIDIA driver and
+Isaac Sim prerequisites.
+
+## 2. Running evaluation
+
+Start the FluxVLA ZMQ model service independently on the model host using the
+[README commands](../README.md#zmq-evaluation-launcher) or the
+[launcher guide](../guides/evaluation.md) (for example listening on
+`tcp://0.0.0.0:15555`).
+
+The released FluxVLA-WAM service exchanges left-first, front-camera EEF58
+poses. The HandsOn client converts the measured world EEF52 state before each
+request and converts the predicted chunk back before the simulator acts.
+For a service that already accepts and returns physical world EEF52, set
+`--cfg-options themis.evaluation.policy_client.pose_format=world_eef52`.
+
+Edit `model.host` / `model.port` and `simulator.gpu_ids` in
+[configs/handson/remote.yaml](../configs/handson/remote.yaml), which points to
+[configs/handson/openwam.py](../configs/handson/openwam.py) (16 executed EEF52
+steps per replan):
+
+```bash
+# Dry-run config check (CPU only)
+bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --smoke --dry-run
+
+# Single-episode smoke test (t24_place_ball_in_bowl, candidate 0)
+bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --smoke
+
+# Official handson-eval-v1 leaderboard evaluation (s4: 66 tasks, 5,800 trials, 6 passes/view)
+bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full
+```
+
+- Add `--save-videos` to retain the native three-view MP4 recordings under
+  `<run_dir>/native`, and `--resume <previous_run_dir>` to continue an
+  interrupted run into the same `<first_run_dir>/native` suite directory.
+- Multiple simulator GPUs can be listed in `simulator.gpu_ids`; each worker
+  routes Vulkan rendering to its assigned physical GPU and coordinates
+  candidate trials into `<run_dir>/native`.
+
+### Development subsets (`s1` and `s2`)
+
+Faster 3-pass development subsets are expressed directly via `--cfg-options`
+(these write `DEV_SUITE.json` instead of `SUITE.json` and are not leaderboard
+submissions):
+
+| Preset | Tasks | Trials / task | Episodes | Render passes / view | `--cfg-options` |
+| --- | --- | ---: | ---: | --- | --- |
+| `s1` | 10 Core tasks (`t03`, `t05`, `t09`, `t10`, `t14`, `t16`, `t21`, `t24`, `t32`, `t35`) | 20 | 200 | 3 | `themis.evaluation.episodes_per_task=20 themis.evaluation.environment.suite=s1 themis.evaluation.environment.renders_per_view=3` |
+| `s2` | Core-50 | 20 | 1,000 | 3 | `themis.evaluation.episodes_per_task=20 themis.evaluation.environment.suite=core themis.evaluation.environment.renders_per_view=3` |
+| `s4` (default) | Core-50 + Transfer-16 | 100 / 50 | 5,800 | 6 (official) | *(none)* |
+
+## 3. Packaging and verifying a leaderboard submission
+
+For a completed official 6-pass `--full` run (`<run_dir>/native`), summarize
+and verify the submission bundle in `$HANDSON_ROOT`:
+
+```bash
+"$HANDSON_PYTHON" -m handson.evaluation.suite summarize \
+  "<run_dir>/native" \
+  --out "$HANDSON_ROOT/leaderboard/submissions/<YYYYMMDD>_<team>_<model>"
+"$HANDSON_PYTHON" -m handson.evaluation.suite check \
+  "$HANDSON_ROOT/leaderboard/submissions/<YYYYMMDD>_<team>_<model>" \
+  --git-repo "$HANDSON_ROOT" --git-ref origin/main
+```

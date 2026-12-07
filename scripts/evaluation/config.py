@@ -212,7 +212,8 @@ def load_config(path, *, mode=None, overrides=None):
         smoke_tasks = {
             'RoboDojoEnvironment': 'put_bottles_into_dustbin',
             'LiberoEnvironment': '0',
-            'RoboLabEnvironment': 'BananaInBowlTask'
+            'RoboLabEnvironment': 'BananaInBowlTask',
+            'HandsOnEnvironment': 't24_place_ball_in_bowl'
         }
         if robotwin_tasks:
             smoke_tasks[kind] = robotwin_tasks[0]
