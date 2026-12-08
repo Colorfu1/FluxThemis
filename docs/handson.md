@@ -25,14 +25,20 @@ Isaac Sim prerequisites.
 
 ## 2. Running evaluation
 
-Start the FluxVLA ZMQ model service independently on the model host using the
-[README commands](../README.md#zmq-evaluation-launcher) or the
-[launcher guide](../guides/evaluation.md) (for example listening on
-`tcp://0.0.0.0:15555`).
+From the FluxVLA checkout on the model host, start the HandsOn OpenWAM-E2
+70k service with the checkpoint, normalization statistics and UMT5 vocabulary
+described in the [FluxVLA serving guide](https://github.com/FluxVLA/FluxVLA/blob/main/docs/remote_inference_serving.md).
 
-The released FluxVLA-WAM service exchanges left-first, front-camera EEF58
-poses. The HandsOn client converts the measured world EEF52 state before each
-request and converts the predicted chunk back before the simulator acts.
+```bash
+NPROC_PER_NODE=1 bash scripts/distributed_zmq_server.sh \
+    --config configs/openwam/handson_inference.py
+```
+
+From the FluxThemis checkout, run the simulator commands below. The client
+sends the three RGB views, instruction and measured state in left-first
+front-camera EEF58. FluxVLA returns 32 absolute, denormalized EEF58 targets.
+FluxThemis restores world positions, wrist rotation vectors and right-first
+finger order, then executes the first 16 EEF52 targets before replanning.
 For a service that already accepts and returns physical world EEF52, set
 `--cfg-options themis.evaluation.policy_client.pose_format=world_eef52`.
 
@@ -72,6 +78,14 @@ submissions):
 | `s4` (default) | Core-50 + Transfer-16 | 100 / 50 | 5,800 | 6 (official) | *(none)* |
 
 ## 3. Packaging and verifying a leaderboard submission
+
+The HandsOn Overall score gives each selected task equal weight. Each task's
+rate uses its planned number of trials, including missing or invalid trials
+as failures. Reset-rejected candidates are skipped. For a full run the
+denominators are 100 per Core task and 50 per Transfer task. FluxThemis
+records the official Overall, Core and Transfer scores under
+`metrics.handson` in `result.json`. FluxVLA copies these to `handson` in
+`summary.json`. Episode step counts come from executed simulator actions.
 
 For a completed official 6-pass `--full` run (`<run_dir>/native`), summarize
 and verify the submission bundle in `$HANDSON_ROOT`:

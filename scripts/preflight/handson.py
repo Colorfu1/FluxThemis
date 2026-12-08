@@ -38,7 +38,7 @@ def check_environment():
         raise RuntimeError('HandsOn requires ffmpeg on PATH')
     denoiser = check_denoiser()
     required_lb = ('manifest', 'public_seed', 'trial_dir', 'attempt_dirs',
-                   'attempt_complete', 'attempt_state')
+                   'attempt_complete', 'attempt_state', 'collect_row', 'score')
     required_suite = ('_prepare_run', '_summarize', 'run_record')
     if (getattr(leaderboard, 'PROTOCOL', None) != 'handson-eval-v1'
             or not all(hasattr(leaderboard, name) for name in required_lb)

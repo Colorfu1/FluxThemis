@@ -211,7 +211,8 @@ class EvaluationRun:
             payload['restored_episodes'] = len(self.resume_data['completed'])
         self.start_payload = payload
         self._state.status = EvaluationStatus.RUNNING
-        self.evaluator.on_run_start(self._state.selected_tasks)
+        self.evaluator.on_run_plan(self._state.selected_tasks,
+                                   payload['episodes_per_task_by_task'])
         self.reporter.report_evaluation('run_start', payload)
 
     def on_episode_start(self, payload: Mapping[str, Any]) -> None:

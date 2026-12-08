@@ -187,6 +187,19 @@ def prepare_resume(source, settings):
             raise ValueError('Frozen simulator config changed')
         from mmengine import Config
         frozen = Config.fromfile(str(snapshot), import_custom_modules=False)
+        current = settings['config'].themis.evaluation
+        previous = frozen.themis.evaluation
+        if previous.environment.type == 'HandsOnEnvironment':
+            # Older journals counted the buffered tail of the final chunk.
+            for pair in bundle['completed']:
+                end = pair['end']
+                native_steps = end.get('info', {}).get('native_steps')
+                if native_steps is not None:
+                    end['steps'] = native_steps
+            if (previous.evaluator == dict(type='SuccessRateEvaluator')
+                    and current.evaluator
+                    == dict(type='HandsOnSuccessRateEvaluator')):
+                previous.evaluator = current.evaluator
         if evaluation_settings(frozen) != evaluation_settings(
                 settings['config']):
             raise ValueError('Resume cannot change evaluation settings')
@@ -210,12 +223,11 @@ def prepare_resume(source, settings):
                 elapsed_execution_s=bundle['elapsed_execution_s']),
             lineage=[*original.get('lineage', []),
                      str(source)])
-        current_env = settings['config'].themis.evaluation.environment
+        current_env = current.environment
         destination = output / 'config_snapshot.py'
-        if (current_env.type == 'HandsOnEnvironment'
-                and current_env.get('output_dir')):
-            frozen.themis.evaluation.environment.output_dir = (
-                current_env.output_dir)
+        if current_env.type == 'HandsOnEnvironment':
+            if current_env.get('output_dir'):
+                previous.environment.output_dir = current_env.output_dir
             frozen.dump(str(destination))
             manifest['config_sha256'] = file_hash(destination)
         else:

@@ -150,11 +150,15 @@ def test_smoke_episode_count_uses_environment_capacity(monkeypatch, capacity):
         'put_bottles_into_dustbin'] == plan['local']['episodes']
 
 
-@pytest.mark.parametrize('capacity', [1, 2])
-def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume):
+@pytest.mark.parametrize('capacity,legacy_handson', [(1, False), (2, False),
+                                                     (1, True)])
+def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume,
+                                               legacy_handson):
     source = tmp_path / 'stopped_run'
     source.mkdir()
     cfg = _config(capacity)
+    if legacy_handson:
+        cfg.themis.evaluation.environment = dict(type='HandsOnEnvironment')
     snapshot = source / 'config_snapshot.py'
     cfg.dump(str(snapshot))
     local = dict(task='task', episodes=2)
@@ -180,6 +184,9 @@ def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume):
             execution_policy=ExecutionPolicy.from_environment(environment),
             on_episode_started=lambda job: run.on_episode_start(
                 job.episode_start_payload(utc_now())))[0]
+        if legacy_handson:
+            result.steps = 32
+            result.info['native_steps'] = 21
         run.on_episode_end(result, jobs[0].episode_id)
         run.fail(EvaluationStatus.INTERRUPTED, None, result,
                  dict(error_type='KeyboardInterrupt', message='interrupted'))
@@ -194,6 +201,8 @@ def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume):
     ]
     (source / 'events.jsonl').write_text(''.join(
         json.dumps(row) + '\n' for row in rows))
+    if legacy_handson:
+        cfg.themis.evaluation.evaluator.type = 'HandsOnSuccessRateEvaluator'
     settings = dict(
         config=cfg,
         local=local,
@@ -205,6 +214,11 @@ def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume):
             Path(plan['output']) / 'resume_input.json')
         assert len(bundle['completed']) == 1
         assert bundle['completed'][0]['end']['policy_seed'] == 7
+        if legacy_handson:
+            assert bundle['completed'][0]['end']['steps'] == 21
+            frozen = Config.fromfile(Path(plan['local']['frozen_config']))
+            evaluator = frozen.themis.evaluation.evaluator
+            assert evaluator.type == 'HandsOnSuccessRateEvaluator'
         assert [job['policy_seed'] for job in bundle['jobs']] == [7, 8]
         assert [job['environment_case_index']
                 for job in bundle['jobs']] == [0, 1]

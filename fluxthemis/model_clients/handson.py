@@ -25,27 +25,13 @@ def validate_execute_steps(execute_steps: int) -> int:
     return execute_steps
 
 
-def validate_action_chunk(actions: Any, *, execute_steps: int) -> np.ndarray:
-    """Validate a finite float32 ``[T, 52]`` EEF52 action chunk."""
-    actions = np.asarray(actions, dtype=np.float32)
-    if actions.ndim != 2 or actions.shape[1] != 52 or not np.isfinite(
-            actions).all():
-        raise ValueError('HandsOn policy requires finite [T, 52] actions')
-    if actions.shape[0] < execute_steps:
-        raise ValueError(
-            f'HandsOn policy returned {actions.shape[0]} actions, '
-            f'fewer than execute_steps={execute_steps}')
-    return actions
-
-
 @POLICY_CLIENTS.register_module()
 class HandsOnFluxVLAPolicyClient(FluxVLAPolicyClient):
     """FluxVLA ZMQ policy client for HandsOn physical EEF52 evaluation.
 
-    Sends physical state in the configured coordinate frame, attaches
-    ``execute_steps`` to each request, verifies replan alignment against
-    ``execute_steps``, and checks that each returned chunk contains finite
-    float32 ``[T, 52]`` actions covering ``execute_steps``. See the upstream
+    Sends measured state in the service's coordinate frame and converts its
+    predictions to absolute right-first world EEF52 for the simulator.
+    Checks that each chunk covers the configured execution horizon. See the
     HandsOn benchmark (https://github.com/llltttwww/HandsOn) for the physical
     EEF52 interface.
 
@@ -70,7 +56,10 @@ class HandsOnFluxVLAPolicyClient(FluxVLAPolicyClient):
         self.pose_format = pose_format
 
     def _extra_request_fields(self) -> Mapping[str, Any]:
-        return dict(execute_steps=self.execute_steps)
+        # World-EEF52 services use the executed prefix for their next replan.
+        if self.pose_format == 'world_eef52':
+            return dict(execute_steps=self.execute_steps)
+        return {}
 
     def _validate_state(self, value: Any, name: str) -> np.ndarray:
         state = np.asarray(value)
@@ -92,11 +81,23 @@ class HandsOnFluxVLAPolicyClient(FluxVLAPolicyClient):
         chunk = super().predict_action(observation, context)
         if not isinstance(chunk, ActionChunk):
             raise ValueError('The HandsOn policy must return actions')
+        # The shared client has already decoded a finite float32 [T, A] chunk.
+        actions = chunk.actions
+        width = 58 if self.pose_format == 'camera_eef58' else 52
+        if actions.shape[1] != width:
+            raise ValueError(
+                f'HandsOn {self.pose_format} requires [T, {width}] actions, '
+                f'got {actions.shape}')
+        if len(actions) < self.execute_steps:
+            raise ValueError(
+                f'HandsOn policy returned {len(actions)} actions, '
+                f'fewer than execute_steps={self.execute_steps}')
         if self.pose_format == 'camera_eef58':
-            chunk = ActionChunk(
-                actions=camera_to_world(chunk.actions),
-                metadata=chunk.metadata)
-        validate_action_chunk(chunk.actions, execute_steps=self.execute_steps)
+            world = camera_to_world(actions)
+            if not np.isfinite(world).all():
+                raise ValueError(
+                    'HandsOn action exceeds the world EEF52 range')
+            return ActionChunk(actions=world, metadata=chunk.metadata)
         return chunk
 
 

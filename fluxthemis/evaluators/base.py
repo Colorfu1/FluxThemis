@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Sequence
+from typing import Mapping, Sequence
 
 from fluxthemis.structures import EpisodeResult, TaskSpec
 
@@ -14,6 +14,11 @@ class BaseEvaluator(ABC):
 
     def on_run_start(self, tasks: Sequence[TaskSpec]) -> None:
         """Reset run-level metric state."""
+
+    def on_run_plan(self, tasks: Sequence[TaskSpec],
+                    episodes_per_task: Mapping[str, int]) -> None:
+        """Start evaluation with the selected tasks and their actual quotas."""
+        self.on_run_start(tasks)
 
     @abstractmethod
     def on_episode_end(self, result: EpisodeResult) -> None:

@@ -71,7 +71,7 @@ class EpisodeInterruption:
 
 @dataclass
 class StepResult:
-    """One environment transition with explicit termination semantics."""
+    """One transition with the number of actions executed by the simulator."""
 
     observation: Any
     reward: float = 0.0
@@ -80,6 +80,7 @@ class StepResult:
     success: bool | None = None
     info: Mapping[str, Any] = field(default_factory=dict)
     score: float | None = None
+    executed_steps: int = 1
 
 
 @dataclass

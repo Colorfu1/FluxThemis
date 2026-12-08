@@ -222,10 +222,13 @@ class _EpisodeState:
             raise TypeError('Active environment slot must return a StepResult')
         if not isinstance(transition.info, Mapping):
             raise TypeError('StepResult.info must be a mapping')
+        if type(transition.executed_steps) is not int or (
+                transition.executed_steps < 0):
+            raise ValueError('executed_steps must be a nonnegative integer')
         self.observation = transition.observation
         self.policy_client.observe(self.observation)
         self.episode_return += float(transition.reward)
-        self.steps += 1
+        self.steps += transition.executed_steps
         self.info = dict(transition.info)
         if transition.success is not None:
             self.success = self.success or bool(transition.success)

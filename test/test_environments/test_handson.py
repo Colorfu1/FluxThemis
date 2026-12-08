@@ -10,23 +10,28 @@ import subprocess
 import sys
 import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from mmengine import Config
 from PIL import Image
 
 from fluxthemis.engines.runners.assignment import (EpisodeAssignment,
                                                    ExecutionPolicy)
 from fluxthemis.engines.runners.episode import (build_episode_jobs,
                                                 execute_assignment)
+from fluxthemis.engines.utils import build_policy_client_from_cfg
 from fluxthemis.environments.sim import handson
-from fluxthemis.model_clients.handson import (HandsOnFluxVLAPolicyClient,
-                                              validate_action_chunk)
-from fluxthemis.structures import (ActionChunk, CaseRejection,
-                                   EpisodeInterruption, TaskSpec)
-from fluxthemis.transports.zmq_protocol import decode_frame, encode_frame
+from fluxthemis.evaluators import HandsOnSuccessRateEvaluator
+from fluxthemis.model_clients.handson import HandsOnFluxVLAPolicyClient
+from fluxthemis.structures import (CaseRejection, EpisodeInterruption,
+                                   EpisodeResult, TaskSpec)
+from fluxthemis.transports.zmq_protocol import (decode_frame, decode_header,
+                                                encode_frame)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -88,6 +93,11 @@ def _make_fake_leaderboard(tasks=('t24_place_ball_in_bowl', )):
                 return 'reset_rejected'
         return 'error'
 
+    def collect_row(run, plan, trial, candidate):
+        path, = attempt_dirs(run, plan['task'], candidate)
+        result = json.loads((path / 'episode' / 'RESULT.json').read_text())
+        return dict(status='scored', success=result['success'])
+
     return SimpleNamespace(
         PROTOCOL='handson-eval-v1',
         PROTOCOL_FILE_SHA256=proto_hashes,
@@ -112,6 +122,7 @@ def _make_fake_leaderboard(tasks=('t24_place_ball_in_bowl', )):
         attempt_dirs=attempt_dirs,
         attempt_complete=attempt_complete,
         attempt_state=attempt_state,
+        collect_row=collect_row,
     )
 
 
@@ -158,6 +169,20 @@ def _post_npz(url: str, **arrays: object) -> list[list[float]]:
         return json.load(resp)['actions']
 
 
+def _stub_model_response(monkeypatch, client, predict):
+
+    def request(header, payload):
+        response = dict(
+            type='predict_response',
+            ok=True,
+            request_id=decode_header(header)['request_id'])
+        return response, encode_frame(
+            dict(actions=predict(decode_frame(payload))))
+
+    monkeypatch.setattr(client.transport, '_server_deployment_id', 'dep-0')
+    monkeypatch.setattr(client.transport, 'request', request)
+
+
 def _parse_cli_args(cmd: list[str]) -> dict[str, str]:
     parsed = {}
     it = iter(cmd)
@@ -167,10 +192,15 @@ def _parse_cli_args(cmd: list[str]) -> dict[str, str]:
     return parsed
 
 
-def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path):
-    _install_fake_handson(monkeypatch, ('t24_place_ball_in_bowl', ))
-
-    horizon = 16
+@pytest.mark.parametrize('valid_receipt', [True, False])
+def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path,
+                                                      valid_receipt):
+    lb = _install_fake_handson(monkeypatch, ('t24_place_ball_in_bowl', ))
+    if not valid_receipt:
+        lb.collect_row = lambda *args: dict(
+            status='invalid', success=None, reason='wrong seed')
+    cfg = Config.fromfile(REPO_ROOT / 'configs/handson/openwam.py').themis
+    horizon = cfg.evaluation.environment.action_horizon
     total_native_steps = 21  # 1 full chunk (16) + early stop after 5 steps
     frames = {
         role: np.zeros((480, 854 if role == 'main' else 848, 3), np.uint8)
@@ -197,18 +227,22 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path):
             (output / 'policy_000' / 'main.mp4').write_bytes(b'mp4')
             state = np.zeros(52, np.float32)
             for req_idx in range(2):
-                chunk = np.asarray(
-                    _post_npz(
-                        url,
-                        state=state,
-                        front=frames['main'],
-                        wrist_left=frames['wrist_left'],
-                        wrist_right=frames['wrist_right'],
-                        prompt=np.asarray('Place the ball in the bowl.'),
-                        request=np.asarray(req_idx),
-                    ),
-                    dtype=np.float32,
-                )
+                packet = dict(
+                    state=state,
+                    front=frames['main'],
+                    wrist_left=frames['wrist_left'],
+                    wrist_right=frames['wrist_right'],
+                    prompt=np.asarray('Place the ball in the bowl.'),
+                    request=np.asarray(req_idx))
+                # A native HTTP retry must receive the same chunk.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    requests = [
+                        pool.submit(_post_npz, url, **packet)
+                        for _ in range(2 if req_idx == 0 else 1)
+                    ]
+                    replies = [req.result() for req in requests]
+                assert replies[0] == replies[-1]
+                chunk = np.asarray(replies[0], dtype=np.float32)
                 assert chunk.shape == (horizon, 52)
                 for step_action in chunk:
                     executed_actions.append(step_action)
@@ -241,7 +275,12 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path):
             wait=lambda timeout=None: (t.join(timeout), 0)[1],
         )
 
-    monkeypatch.setattr(handson.subprocess, 'Popen', fake_popen)
+    monkeypatch.setattr(
+        handson, 'subprocess',
+        SimpleNamespace(
+            Popen=fake_popen,
+            STDOUT=subprocess.STDOUT,
+            TimeoutExpired=subprocess.TimeoutExpired))
     env = handson.HandsOnEnvironment(
         output_dir=tmp_path / 'native', action_horizon=horizon)
     env.configure_video_recording(True, None)
@@ -251,20 +290,36 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path):
         assert (tmp_path / 'native' / 'MANIFEST.jsonl').is_file()
         spec, = env.tasks()
         job, = build_episode_jobs([spec], 1, 0, 'sess')
-        client = SimpleNamespace(
-            reset=lambda *a: None,
-            set_episode_id=lambda *a: None,
-            observe=lambda *a: None,
-            predict_action=lambda obs, ctx: ActionChunk(
-                np.full((horizon, 52), ctx['observation_id'] + 1, np.float32)),
-        )
+        client = build_policy_client_from_cfg(
+            cfg.evaluation.policy_client,
+            default_args=dict(transport=cfg.transport))
+        predictions = []
+
+        def predict(packet):
+            assert set(packet) == {
+                'front', 'wrist_left', 'wrist_right', 'state',
+                'task_description'
+            }
+            state = packet['state']
+            assert state.shape == (58, ) and state.dtype == np.float32
+            actions = np.tile(state, (32, 1))
+            # Move the left wrist along camera X. Encode timestep and replan
+            # in each hand's first finger to check the executed prefix.
+            actions[:, 0] += 0.01
+            marker = (1 + len(predictions) * 32 + np.arange(32)) * 0.01
+            predictions.append(marker)
+            actions[:, 9] = marker
+            actions[:, 38] = -marker
+            return actions
+
+        _stub_model_response(monkeypatch, client, predict)
         results = []
         execute_assignment(
             env,
             [client],
             EpisodeAssignment([job]),
             max_episode_steps=1000,
-            execute_horizon=horizon,
+            execute_horizon=cfg.evaluation.execute_horizon,
             stop_on_success=False,
             save_videos=True,
             on_episode_finished=lambda j, r: results.append(r),
@@ -272,11 +327,23 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path):
         )
         assert len(results) == 1
         res = results[0]
-        assert res.success is True
-        assert res.steps == 2 * horizon
+        assert res.success is valid_receipt
+        if not valid_receipt:
+            assert res.info['native_trial_reason'] == 'wrong seed'
+        assert res.steps == total_native_steps
+        assert res.model_calls == 2
         assert res.info['native_steps'] == total_native_steps
         assert len(res.info['video_paths']) == 1
         assert len(executed_actions) == total_native_steps
+        assert len(predictions) == 2
+        expected = np.r_[predictions[0][:16], predictions[1][:5]]
+        native = np.stack(executed_actions)
+        np.testing.assert_allclose(native[:, 32], expected)
+        np.testing.assert_allclose(native[:, 6], -expected)
+        np.testing.assert_allclose(
+            native[0, 26:29], [-0.00014220, -0.00999899, 0.00000627],
+            atol=1e-7)
+        np.testing.assert_allclose(native[0, :3], 0, atol=1e-7)
         attempt_dir = (
             tmp_path / 'native' / 'trials' / 't24_place_ball_in_bowl' / '000' /
             'attempt_00')
@@ -287,15 +354,27 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path):
         env.close()
 
 
-def test_handson_rejection_and_retry_outcomes(monkeypatch, tmp_path):
-    _install_fake_handson(monkeypatch, ('t24_place_ball_in_bowl', ))
+@pytest.mark.parametrize('failure,message,exit_code', [
+    ('crash', 'failed after 2 attempts', 134),
+    ('timeout', 'stalled', 'timeout'),
+])
+def test_handson_rejection_and_retry_outcomes(monkeypatch, tmp_path, failure,
+                                              message, exit_code):
+    lb = _install_fake_handson(monkeypatch, ('t24_place_ball_in_bowl', ))
 
-    outcomes = iter(['reject', 'crash', 'crash'])
+    outcomes = iter(['reject', failure, failure])
+    popen = subprocess.Popen
 
     def fake_popen(cmd, stdout, stderr, env, start_new_session):
         opts = _parse_cli_args(cmd)
         output = Path(opts['--output'])
         mode = next(outcomes)
+        if mode == 'timeout':
+            return popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                         stdout=stdout,
+                         stderr=stderr,
+                         env=env,
+                         start_new_session=start_new_session)
         output.mkdir(parents=True)
         if mode == 'reject':
             (output / 'ERROR.json').write_text(
@@ -314,7 +393,7 @@ def test_handson_rejection_and_retry_outcomes(monkeypatch, tmp_path):
 
     monkeypatch.setattr(handson.subprocess, 'Popen', fake_popen)
     env = handson.HandsOnEnvironment(
-        output_dir=tmp_path / 'native', max_attempts=2)
+        output_dir=tmp_path / 'native', max_attempts=2, native_timeout_s=0.1)
     env.setup()
     try:
         spec, = env.tasks()
@@ -324,10 +403,23 @@ def test_handson_rejection_and_retry_outcomes(monkeypatch, tmp_path):
             spec, 0, environment_seed=0, environment_case_index=0)
         assert isinstance(rej_cached, CaseRejection)
 
+        # Native retry budgets are per evaluator revision. An older failure
+        # and an interrupted attempt leave both current attempts available.
+        root = lb.trial_dir(env.output_dir, spec.task_id, 1)
+        current = lb.evaluator_identity()['git_commit']
+        for index, (commit, code) in enumerate([('older', 134),
+                                                (current, 'interrupted')]):
+            old = root / f'attempt_{index:02d}'
+            old.mkdir(parents=True)
+            (old / 'ATTEMPT.json').write_text(
+                json.dumps(dict(evaluator_commit=commit, exit_code=code)))
         intr = env.reset(spec, 0, environment_seed=0, environment_case_index=1)
         assert isinstance(intr, EpisodeInterruption)
-        with pytest.raises(RuntimeError, match='failed after 2 attempts'):
+        with pytest.raises(RuntimeError, match=message):
             env.reset(spec, 0, environment_seed=0, environment_case_index=1)
+        last = lb.attempt_dirs(env.output_dir, spec.task_id, 1)[-1]
+        code = json.loads((last / 'ATTEMPT.json').read_text())['exit_code']
+        assert code == exit_code
     finally:
         env.close()
 
@@ -348,9 +440,52 @@ def test_dev_renders_per_view_and_gpu_routing(monkeypatch, tmp_path):
         assert [t.task_id for t in env.tasks()] == list(handson.S1_TASKS)
         cmd, child_env = env._build_command('t24_place_ball_in_bowl', 42,
                                             tmp_path / 'ep')
-        assert cmd[1:3] == ['-m', 'fluxthemis.environments.sim.handson']
-        assert child_env[handson._RENDERER_GPU_ENV] == '2'
-        assert child_env[handson._RENDERS_ENV] == '3'
+        # Exercise the actual -m supervisor and nested worker entry points.
+        package = tmp_path / 'handson' / 'evaluation'
+        package.mkdir(parents=True)
+        (package.parent / '__init__.py').touch()
+        (package / '__init__.py').touch()
+        (package / 'task_contracts.py').write_text(
+            dedent("""\
+            import os
+            def configure():
+                os.environ.pop('HANDSON_ISAACSIM_RENDERER_GPU', None)
+            """))
+        (package / 'cameras.py').write_text(
+            dedent("""\
+            def capture_split_views(capture_one):
+                return capture_one()
+            def probe():
+                return capture_split_views(lambda: list(range(6)))
+            def write_new(path, payload):
+                return payload
+            """))
+        (package / 'cli.py').write_text(
+            dedent("""\
+            import json, os, subprocess, sys
+            from . import cameras, task_contracts
+            def main():
+                if '--worker' not in sys.argv:
+                    cmd = [sys.executable, '-m', 'handson.evaluation']
+                    child = subprocess.Popen(cmd + sys.argv[1:] + ['--worker'])
+                    raise SystemExit(child.wait())
+                task_contracts.configure()
+                payload = dict(renders_per_view=6)
+                receipt = cameras.write_new('camera_000.json', payload)
+                gpu = os.environ['HANDSON_ISAACSIM_RENDERER_GPU']
+                print(json.dumps([gpu, cameras.probe(),
+                                  receipt['renders_per_view']]))
+            """))
+        child_env['PYTHONPATH'] = str(tmp_path)
+        proc = subprocess.run(
+            cmd,
+            env=child_env,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30)
+        assert json.loads(proc.stdout) == ['2', [0, 1, 2], 3]
     finally:
         env.close()
 
@@ -359,46 +494,15 @@ def test_dev_renders_per_view_and_gpu_routing(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match='non-official'):
         official.setup()
 
-    contracts = SimpleNamespace(configure=lambda *a, **k: os.environ.pop(
-        'HANDSON_ISAACSIM_RENDERER_GPU', None))
-    with handson._preserve_renderer_gpu(contracts, '2'):
-        contracts.configure('t24_place_ball_in_bowl')
-        assert os.environ['HANDSON_ISAACSIM_RENDERER_GPU'] == '2'
-
 
 @pytest.mark.parametrize('pose_format,width', [('world_eef52', 52),
                                                ('camera_eef58', 58)])
-def test_handson_policy_client_contract(pose_format, width):
-    with pytest.raises(ValueError, match='finite'):
-        validate_action_chunk(np.zeros((16, 51), np.float32), execute_steps=16)
-    with pytest.raises(ValueError, match='fewer than execute_steps'):
-        validate_action_chunk(np.zeros((15, 52), np.float32), execute_steps=16)
+def test_handson_policy_client_contract(monkeypatch, pose_format, width):
+    packets = []
 
-    sent_frames = []
-
-    class FakeZMQTransport:
-        server_deployment_id = 'dep-0'
-        request_timeout_s = 30.0
-
-        def request(self, header, payload):
-            sent_frames.append((header, payload))
-            resp_header = {
-                'type': 'predict_response',
-                'request_id': 'r0',
-                'status': 'ok',
-            }
-            resp_body = encode_frame({
-                'actions':
-                np.tile(decode_frame(payload)['state'], (16, 1)),
-                'metadata': {},
-            })
-            return resp_header, resp_body
-
-        def validate_response(self, header, request_id):
-            pass
-
-        def close(self):
-            pass
+    def predict(packet):
+        packets.append(packet)
+        return np.tile(packet['state'], (32, 1))
 
     client = HandsOnFluxVLAPolicyClient(
         dict(
@@ -409,7 +513,7 @@ def test_handson_policy_client_contract(pose_format, width):
         execute_steps=16,
         pose_format=pose_format,
     )
-    client.transport = FakeZMQTransport()
+    _stub_model_response(monkeypatch, client, predict)
     client.reset(TaskSpec('t24_place_ball_in_bowl'), 0, 7)
     client.set_episode_id('ep-0')
     obs = {
@@ -423,21 +527,82 @@ def test_handson_policy_client_contract(pose_format, width):
         'task_description': 'pick ball'
     })
     measured = obs['state']
-    wire = decode_frame(sent_frames[0][1])['state']
+    wire = packets[0]['state']
     assert wire.shape == (width, )
     if width == 58:
         np.testing.assert_array_equal(wire[9:29], measured[32:52])
         np.testing.assert_array_equal(wire[38:58], measured[6:26])
         assert not np.allclose(wire[:3], measured[26:29])
-    assert chunk.actions.shape == (16, 52)
+    assert chunk.actions.shape == (32, 52)
     np.testing.assert_allclose(
-        chunk.actions, np.tile(measured, (16, 1)), rtol=0, atol=3e-7)
-    assert decode_frame(sent_frames[0][1])['execute_steps'] == 16
+        chunk.actions, np.tile(measured, (32, 1)), rtol=0, atol=3e-7)
+    if pose_format == 'world_eef52':
+        assert packets[0]['execute_steps'] == 16
+    else:
+        assert 'execute_steps' not in packets[0]
     with pytest.raises(ValueError, match='must execute 16 actions'):
         client.predict_action(obs, {
             'observation_id': 8,
             'task_description': 'pick ball'
         })
+
+    for shape, message in [((32, 80), 'requires'),
+                           ((15, width), 'fewer than')]:
+        client.reset(TaskSpec('t24_place_ball_in_bowl'), 0, 7)
+        _stub_model_response(monkeypatch, client,
+                             lambda packet: np.zeros(shape, np.float32))
+        with pytest.raises(ValueError, match=message):
+            client.predict_action(
+                obs, dict(observation_id=0, task_description='pick ball'))
+
+
+def test_handson_scoring_passes_the_selected_trial_plan(monkeypatch):
+    lb = _install_fake_handson(monkeypatch, ('t01', 'eval_gen01', 't02'))
+
+    def score(rows, track):
+        assert track == 'multi_task'
+        assert [(r['task'], r['suite'], r['status'], r['success'])
+                for r in rows] == [
+                    ('t01', 'core', 'scored', True),
+                    ('t01', 'core', 'missing', None),
+                    ('eval_gen01', 'transfer', 'invalid', False),
+                    ('t02', 'core', 'missing', None),
+                ]
+        return dict(
+            overall=dict(rate=0.166667, percent=16.67),
+            suites=dict(core=dict(percent=25.0), transfer=dict(percent=0.0)),
+            tasks=[
+                dict(task='t01', rate=0.5),
+                dict(task='eval_gen01', rate=0.0),
+                dict(task='t02', rate=0.0)
+            ])
+
+    lb.score = score
+    quotas = dict(t01=2, eval_gen01=1, t02=1)
+    evaluator = HandsOnSuccessRateEvaluator()
+    evaluator.on_run_plan([TaskSpec(name) for name in quotas], quotas)
+    for task, status in [('t01', 'scored'), ('eval_gen01', 'invalid')]:
+        evaluator.on_episode_end(
+            EpisodeResult(
+                task_id=task,
+                episode_index=0,
+                policy_seed=1,
+                environment_seed=1,
+                environment_case_index=2,
+                success=status == 'scored',
+                episode_return=0,
+                steps=21,
+                duration_s=1,
+                termination_reason='terminated',
+                model_calls=2,
+                info=dict(native_trial_status=status)))
+    metrics = evaluator.summarize()
+    assert metrics['overall']['episodes'] == 2
+    assert metrics['overall']['successes'] == 1
+    assert metrics['overall']['success_rate'] == 0.166667
+    assert metrics['tasks']['t01']['success_rate'] == 0.5
+    assert metrics['tasks']['t02']['episodes'] == 0
+    assert metrics['handson']['suites']['core']['percent'] == 25.0
 
 
 def test_handson_remote_config_modes(monkeypatch):
@@ -460,6 +625,7 @@ def test_handson_remote_config_modes(monkeypatch):
     ev = full['config'].themis.evaluation
     assert ev.task_ids is None
     assert ev.episodes_per_task == 100
+    assert ev.evaluator.type == 'HandsOnSuccessRateEvaluator'
     assert len(ev.episodes_per_task_overrides) == 16
     assert set(ev.episodes_per_task_overrides.values()) == {50}
 
