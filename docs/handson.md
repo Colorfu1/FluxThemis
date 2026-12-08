@@ -39,8 +39,6 @@ sends the three RGB views, instruction and measured state in left-first
 front-camera EEF58. FluxVLA returns 32 absolute, denormalized EEF58 targets.
 FluxThemis restores world positions, wrist rotation vectors and right-first
 finger order, then executes the first 16 EEF52 targets before replanning.
-For a service that already accepts and returns physical world EEF52, set
-`--cfg-options themis.evaluation.policy_client.pose_format=world_eef52`.
 
 Edit `model.host` / `model.port` and `simulator.gpu_ids` in
 [configs/handson/remote.yaml](../configs/handson/remote.yaml), which points to

@@ -52,7 +52,11 @@ def _rotation6d(value):
 
 def _pack(position, orientation, joints):
     hands = np.concatenate((position, orientation, joints), axis=-1)
-    return hands.reshape(*hands.shape[:-2], -1).astype(np.float32)
+    with np.errstate(over='ignore'):
+        poses = hands.reshape(*hands.shape[:-2], -1).astype(np.float32)
+    if not np.isfinite(poses).all():
+        raise ValueError('Converted HandsOn pose exceeds the float32 range')
+    return poses
 
 
 def world_to_camera(world):

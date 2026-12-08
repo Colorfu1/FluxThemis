@@ -495,24 +495,20 @@ def test_dev_renders_per_view_and_gpu_routing(monkeypatch, tmp_path):
         official.setup()
 
 
-@pytest.mark.parametrize('pose_format,width', [('world_eef52', 52),
-                                               ('camera_eef58', 58)])
-def test_handson_policy_client_contract(monkeypatch, pose_format, width):
+def test_handson_policy_client_contract(monkeypatch):
     packets = []
 
     def predict(packet):
         packets.append(packet)
         return np.tile(packet['state'], (32, 1))
 
-    client = HandsOnFluxVLAPolicyClient(
-        dict(
-            image_keys=['front', 'wrist_left', 'wrist_right'],
-            state_keys=['state'],
-            unnorm_key='handson',
-        ),
-        execute_steps=16,
-        pose_format=pose_format,
-    )
+    transport = dict(
+        image_keys=['front', 'wrist_left', 'wrist_right'],
+        state_keys=['state'],
+        unnorm_key='handson')
+    with pytest.raises(ValueError, match='requires camera_eef58'):
+        HandsOnFluxVLAPolicyClient(transport, pose_format='world_eef52')
+    client = HandsOnFluxVLAPolicyClient(transport)
     _stub_model_response(monkeypatch, client, predict)
     client.reset(TaskSpec('t24_place_ball_in_bowl'), 0, 7)
     client.set_episode_id('ep-0')
@@ -528,32 +524,38 @@ def test_handson_policy_client_contract(monkeypatch, pose_format, width):
     })
     measured = obs['state']
     wire = packets[0]['state']
-    assert wire.shape == (width, )
-    if width == 58:
-        np.testing.assert_array_equal(wire[9:29], measured[32:52])
-        np.testing.assert_array_equal(wire[38:58], measured[6:26])
-        assert not np.allclose(wire[:3], measured[26:29])
+    assert wire.shape == (58, )
+    np.testing.assert_array_equal(wire[9:29], measured[32:52])
+    np.testing.assert_array_equal(wire[38:58], measured[6:26])
+    assert not np.allclose(wire[:3], measured[26:29])
     assert chunk.actions.shape == (32, 52)
     np.testing.assert_allclose(
         chunk.actions, np.tile(measured, (32, 1)), rtol=0, atol=3e-7)
-    if pose_format == 'world_eef52':
-        assert packets[0]['execute_steps'] == 16
-    else:
-        assert 'execute_steps' not in packets[0]
+    assert 'execute_steps' not in packets[0]
     with pytest.raises(ValueError, match='must execute 16 actions'):
         client.predict_action(obs, {
             'observation_id': 8,
             'task_description': 'pick ball'
         })
 
-    for shape, message in [((32, 80), 'requires'),
-                           ((15, width), 'fewer than')]:
+    for shape, message in [((32, 52), 'ending in 58'),
+                           ((32, 80), 'ending in 58'),
+                           ((15, 58), 'fewer than')]:
         client.reset(TaskSpec('t24_place_ball_in_bowl'), 0, 7)
         _stub_model_response(monkeypatch, client,
                              lambda packet: np.zeros(shape, np.float32))
         with pytest.raises(ValueError, match=message):
             client.predict_action(
                 obs, dict(observation_id=0, task_description='pick ball'))
+
+    # A finite world position can overflow float32 in the rotated frame.
+    client.reset(TaskSpec('t24_place_ball_in_bowl'), 0, 7)
+    _stub_model_response(monkeypatch, client, predict)
+    obs['state'][:3] = np.finfo(np.float32).max
+    with pytest.raises(ValueError, match='float32 range'):
+        client.predict_action(
+            obs, dict(observation_id=0, task_description='pick ball'))
+    assert len(packets) == 1
 
 
 def test_handson_scoring_passes_the_selected_trial_plan(monkeypatch):
