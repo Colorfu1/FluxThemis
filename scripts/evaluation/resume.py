@@ -232,7 +232,7 @@ def verify_environment(plan, runtime):
     current = runtime.identity()
     # Legacy fingerprints include repository sources and cannot distinguish
     # code updates from dependency changes. Compare recorded runtime fields.
-    for field in ('python', 'packages', 'oidn'):
+    for field in ('python', 'packages', 'oidn', 'pear_manifest_sha256'):
         if field in expected and expected[field] != current.get(field):
             raise ValueError(
                 f'Simulator {field} changed since the original evaluation')

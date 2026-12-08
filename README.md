@@ -54,6 +54,9 @@ cd /root/projects/FluxThemis
 bash scripts/install_robodojo.sh
 ```
 
+For PEAR's pickup and alignment evaluation, use the paired FluxVLA policy
+service and PEAR simulator adapter. [PEAR setup and launch](docs/pear.md)
+
 For RoboTwin 2.0:
 
 ```bash

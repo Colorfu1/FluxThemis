@@ -1,0 +1,10 @@
+version: 1
+simulator:
+  config: pickup_align.py
+  gpu_ids: [0]
+  workers_per_gpu: 1
+model:
+  host: 127.0.0.1
+  port: 15555
+run:
+  output_root: ../../work_dirs/pear_pickup_align

@@ -211,6 +211,7 @@ def load_config(path, *, mode=None, overrides=None):
     if mode == 'smoke':
         smoke_tasks = {
             'RoboDojoEnvironment': 'put_bottles_into_dustbin',
+            'PearEnvironment': 'general_pickup',
             'LiberoEnvironment': '0',
             'RoboLabEnvironment': 'BananaInBowlTask'
         }
@@ -253,7 +254,7 @@ def load_config(path, *, mode=None, overrides=None):
         if any(t not in robotwin_tasks for t in selected):
             raise ValueError('RoboTwin task_ids must belong to task_suite')
     robodojo_root = robotwin_root = robolab_root = assets = None
-    if kind == 'RoboDojoEnvironment':
+    if kind in ('RoboDojoEnvironment', 'PearEnvironment'):
         value = sim['robodojo_root'] or environment.get(
             'robodojo_root') or os.environ.get('ROBODOJO_ROOT') or str(
                 ROOT.parent / 'RoboDojo')

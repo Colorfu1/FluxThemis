@@ -61,11 +61,15 @@ class FluxVLAPolicyClient(BasePolicyClient):
                  send_policy_context: bool = False,
                  send_environment_feedback: bool = True,
                  *,
+                 accept_policy_stop: bool = False,
                  history: Mapping[str, Any] | None = None,
                  replan_steps: int = 24) -> None:
         if not isinstance(send_policy_context, bool):
             raise TypeError('send_policy_context must be a boolean')
         self.send_policy_context = send_policy_context
+        if not isinstance(accept_policy_stop, bool):
+            raise TypeError('accept_policy_stop must be a boolean')
+        self.accept_policy_stop = accept_policy_stop
         if not isinstance(send_environment_feedback, bool):
             raise TypeError('send_environment_feedback must be a boolean')
         self.send_environment_feedback = send_environment_feedback
@@ -325,7 +329,8 @@ class FluxVLAPolicyClient(BasePolicyClient):
             raise RuntimeError('FluxVLA prediction metadata must be a mapping')
         self._response_metadata = dict(metadata)
         if 'policy_stop' in body:
-            if not self.send_policy_context or 'actions' in body:
+            if (not (self.send_policy_context or self.accept_policy_stop)
+                    or 'actions' in body):
                 raise RuntimeError('Unexpected or ambiguous policy stop')
             stop = body['policy_stop']
             if not isinstance(stop, Mapping) or set(stop) != {

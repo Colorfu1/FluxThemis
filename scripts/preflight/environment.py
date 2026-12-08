@@ -1,5 +1,6 @@
 """Inspect simulator dependencies, assets and layouts without starting CUDA."""
 
+import hashlib
 import importlib
 import importlib.metadata
 import json
@@ -22,6 +23,32 @@ def check_environment(config_path):
         root = os.environ.get('ROBODOJO_ROOT') or environment['robodojo_root']
         identity = check_robodojo(root)
         assets['assets'] = str(Path(root) / 'Assets')
+    elif kind == 'PearEnvironment':
+        from pear.envs.robodojo.env import RoboDojoEnv
+        from pear.sim.process import SimulatorProcess
+
+        from fluxthemis.environments.sim.pear import manifest_path
+        root = Path(
+            os.environ.get('ROBODOJO_ROOT') or environment['robodojo_root'])
+        for name in ('env_cfg/arx_x5.yml', 'src/eval_client/eval_env.py',
+                     'env/camera_manager/capture/render_sync.py',
+                     'Assets/Eval_Layout', 'Assets/Robots', 'Assets/Object'):
+            if not (root / name).exists():
+                raise ValueError(
+                    f'Missing PEAR simulator input: {root / name}')
+        packages = {
+            name: importlib.metadata.version(name)
+            for name in ('torch', 'isaacsim', 'isaaclab', 'numpy', 'Pillow')
+        }
+        identity = dict(
+            status='ok',
+            python=sys.version,
+            packages=packages,
+            environment=RoboDojoEnv.__name__,
+            process=SimulatorProcess.__name__,
+            pear_manifest_sha256=hashlib.sha256(
+                manifest_path().read_bytes()).hexdigest())
+        assets['assets'] = str(root / 'Assets')
     elif kind == 'RoboTwinEnvironment':
         from .robotwin import check_environment as check_robotwin
         root = os.environ.get('ROBOTWIN_ROOT') or environment['robotwin_root']
@@ -61,14 +88,18 @@ def check_layouts(config):
     from fluxthemis.engines.runners import config as runner_config
     from fluxthemis.engines.utils import build_environment_from_cfg
     cfg = runner_config.load_distributed_evaluation_config(config)
-    if (cfg['environment']['type'] == 'RoboDojoEnvironment'
+    if (cfg['environment']['type']
+            in ('PearEnvironment', 'RoboDojoEnvironment')
             and os.environ.get('ROBODOJO_ROOT')):
         cfg['environment']['robodojo_root'] = os.environ['ROBODOJO_ROOT']
     environment = build_environment_from_cfg(cfg['environment'])
     if hasattr(environment, 'validate_layouts'):
+        options = (
+            dict(task_ids=cfg.get('task_ids'))
+            if cfg['environment']['type'] == 'PearEnvironment' else {})
         counts = environment.validate_layouts(
             cfg.get('episodes_per_task', 1),
-            cfg.get('episodes_per_task_overrides'))
+            cfg.get('episodes_per_task_overrides'), **options)
         print(json.dumps(dict(status='ok', layout_counts=counts)))
 
 

@@ -24,6 +24,7 @@ from fluxthemis.structures import (ActionChunk, CaseRejection,
                                    TaskSpec)
 
 from .assignment import EpisodeAssignment, ExecutionPolicy
+from .resume import environment_seed_for_case
 from .video import EpisodeVideoRecorder
 
 
@@ -111,8 +112,8 @@ def build_episode_jobs(
 ) -> list[EpisodeJob]:
     """Build stable task-major jobs independent of worker completion order.
 
-    Seeds advance globally, while environment cases restart at zero for every
-    task.
+    Policy seeds advance globally. Tasks can supply a simulator seed per case.
+    Environment cases restart at zero for every task.
     """
     overrides = episodes_per_task_overrides or {}
     jobs = []
@@ -131,7 +132,8 @@ def build_episode_jobs(
                     episode_index=episode_index,
                     episodes_per_task=task_episode_count,
                     policy_seed=policy_seed,
-                    environment_seed=policy_seed,
+                    environment_seed=environment_seed_for_case(
+                        task.metadata, episode_index, policy_seed),
                     environment_case_index=episode_index,
                     episode_id=episode_id,
                 ))

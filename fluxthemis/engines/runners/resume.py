@@ -66,6 +66,15 @@ def manifest(start):
     return {key: start.get(key) for key in keys}
 
 
+def environment_seed_for_case(metadata, index, default):
+    seeds = metadata.get('environment_seeds')
+    if seeds is None:
+        return default
+    if index >= len(seeds):
+        raise ValueError(f'No environment seed for manifest row {index}')
+    return seeds[index]
+
+
 def canonical_jobs(start):
     task_ids = [task['task_id'] for task in start['tasks']]
     counts = start['episodes_per_task_by_task']
@@ -89,7 +98,8 @@ def canonical_jobs(start):
                     task_id=task_id,
                     episode_index=index,
                     policy_seed=seed,
-                    environment_seed=seed,
+                    environment_seed=environment_seed_for_case(
+                        task.get('metadata', {}), index, seed),
                     environment_case_index=index))
     if len(jobs) != start['total_episodes'] or len({identity(j)
                                                     for j in jobs

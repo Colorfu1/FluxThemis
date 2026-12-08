@@ -5,8 +5,9 @@ from .base import (BaseEnvironment, EnvironmentResetRequest,
                    SingleEnvironmentAdapter)
 from .mock import MockEnvironment, MockVectorEnvironment
 from .real import BaseRealRobotEnvironment
-from .sim import (GymnasiumEnvironment, LiberoEnvironment, RoboCasaEnvironment,
-                  RoboDojoEnvironment, RoboLabEnvironment, RoboTwinEnvironment)
+from .sim import (GymnasiumEnvironment, LiberoEnvironment, PearEnvironment,
+                  RoboCasaEnvironment, RoboDojoEnvironment, RoboLabEnvironment,
+                  RoboTwinEnvironment)
 
 __all__ = [
     'BaseEnvironment',
@@ -19,6 +20,7 @@ __all__ = [
     'LiberoEnvironment',
     'MockEnvironment',
     'MockVectorEnvironment',
+    'PearEnvironment',
     'RoboCasaEnvironment',
     'RoboDojoEnvironment',
     'RoboLabEnvironment',
