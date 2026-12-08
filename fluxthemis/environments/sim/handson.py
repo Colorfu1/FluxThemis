@@ -15,8 +15,10 @@ import tempfile
 import threading
 import time
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,14 +31,12 @@ from fluxthemis.engines.runners.resume import atomic_json
 from fluxthemis.engines.utils import ENVIRONMENTS
 from fluxthemis.environments.base import SingleEnvironmentAdapter
 from fluxthemis.structures import (CaseRejection, EpisodeInterruption,
-                                   StepResult, TaskSpec)
+                                   StepResult, TaskSpec, positive_integer)
 
 TRACK = 'multi_task'
 DEV_RUN_SCHEMA = 'fluxthemis_handson_dev_v1'
 TRANSPORT = 'http_physical_eef52'
 NATIVE_RENDERS_PER_VIEW = 6
-DEFAULT_ACTION_HORIZON = 16
-MAX_ACTION_HORIZON = 100
 SUITES = ('all', 'core', 'transfer', 's1')
 S1_TASKS: tuple[str, ...] = (
     't03_cover_box',
@@ -55,39 +55,36 @@ NATIVE_VIEWS = ('main', 'wrist_left', 'wrist_right')
 _RENDERS_ENV = 'FLUXTHEMIS_HANDSON_RENDERS_PER_VIEW'
 _RENDERER_GPU_ENV = 'FLUXTHEMIS_HANDSON_RENDERER_GPU'
 _NATIVE_MODULE = 'handson.evaluation'
-_LEADERBOARD_ATTRS = ('manifest', 'public_seed', 'trial_dir', 'attempt_dirs',
-                      'attempt_complete', 'attempt_state', 'collect_row')
 
 
-class NativeStallError(RuntimeError):
-    """Raised when the native evaluator stops responding without exiting."""
+def check_suite_interfaces():
+    """Load the HandsOn leaderboard and verify the evaluation protocol."""
+    from handson.evaluation import leaderboard, suite
+
+    required = ('manifest', 'public_seed', 'trial_dir', 'attempt_dirs',
+                'attempt_complete', 'attempt_state', 'collect_row', 'score',
+                'evaluator_identity', 'SKIPPED')
+    if (getattr(leaderboard, 'PROTOCOL', None) != 'handson-eval-v1'
+            or not all(hasattr(leaderboard, name) for name in required)
+            or not hasattr(suite, '_prepare_run')):
+        raise RuntimeError(
+            'Incompatible HandsOn evaluation suite; install a '
+            'compatible version with scripts/install_handson.sh')
+    return leaderboard
 
 
-def validate_action_horizon(value: int) -> int:
-    """Validate an integer action/render horizon in ``[1, 100]``."""
-    if (isinstance(value, bool) or not isinstance(value, int)
-            or not 1 <= value <= MAX_ACTION_HORIZON):
-        raise ValueError(
-            f'action_horizon must be an int in [1, {MAX_ACTION_HORIZON}], '
-            f'got {value!r}')
+def _bounded_count(value: int, name: str, maximum: int) -> int:
+    if positive_integer(value, name) > maximum:
+        raise ValueError(f'{name} must be at most {maximum}, got {value!r}')
     return value
 
 
-def validate_renders_per_view(value: int) -> int:
-    """Validate an integer camera render pass count in ``[1, 16]``."""
-    if isinstance(
-            value,
-            bool) or not isinstance(value, int) or not (1 <= value <= 16):
-        raise ValueError(
-            f'renders_per_view must be an int in [1, 16], got {value!r}')
-    return value
-
-
-def validate_suite(value: str) -> str:
-    """Validate a HandsOn suite selector."""
-    if not isinstance(value, str) or value not in SUITES:
-        raise ValueError(f'suite must be one of {SUITES}, got {value!r}')
-    return value
+def _eef52(value: Any) -> np.ndarray:
+    vector = np.asarray(value)
+    if (vector.shape != (52, ) or vector.dtype != np.float32
+            or not np.isfinite(vector).all()):
+        raise ValueError('Expected a finite float32 HandsOn EEF52 vector')
+    return vector
 
 
 @dataclass
@@ -102,11 +99,9 @@ class _TrialBridge:
     can_retry: bool
     proc: subprocess.Popen
     started: float = field(default_factory=time.monotonic)
-    cond: threading.Condition = field(default_factory=threading.Condition)
-    post_lock: threading.Lock = field(default_factory=threading.Lock)
     pending_req: dict[str, Any] | None = None
-    last_reply: tuple[int, bytes] | None = None
-    aborted: bool = False
+    request_index: int = -1
+    reply: Future[bytes | None] | None = None
 
     @property
     def episode(self) -> Path:
@@ -124,13 +119,9 @@ class _TrialBridge:
 class HandsOnEnvironment(SingleEnvironmentAdapter):
     """Run official ``handson-eval-v1`` trials through FluxThemis.
 
-    Starts a localhost ``http_physical_eef52`` endpoint and spawns one isolated
-    native ``handson.evaluation`` process per candidate trial, matching the
-    official ``handson.evaluation.suite`` directory layout, public candidate
-    seeds, ``RecordingOriginStabilityError`` skipping, retry budget, and
-    terminal receipt checks. When ``renders_per_view == 6``, ``output_dir`` is
-    a complete ``handson_suite_run_v2`` directory ready for
-    ``python -m handson.evaluation.suite summarize``. Upstream benchmark:
+    Each candidate runs in a native evaluator process. Its localhost policy
+    requests drive reset and step. The official suite owns seeds, terminal
+    receipts and the six-pass submission layout. Upstream benchmark:
     https://github.com/llltttwww/HandsOn.
 
     Args:
@@ -158,29 +149,29 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         suite: str = 'all',
         tasks: Sequence[str] | None = None,
         output_dir: str | Path | None = None,
-        action_horizon: int = DEFAULT_ACTION_HORIZON,
+        action_horizon: int = 16,
         renders_per_view: int = NATIVE_RENDERS_PER_VIEW,
         max_attempts: int = 3,
         native_timeout_s: float = 900.0,
         allow_dirty_evaluator: bool = False,
         render_device_map: Mapping[str, int] | None = None,
     ) -> None:
-        self.suite = validate_suite(suite)
-        if tasks is not None:
-            task_list = tuple(str(t) for t in tasks)
-            if not task_list or len(set(task_list)) != len(task_list):
-                raise ValueError('tasks must be a non-empty unique sequence')
-            self.task_ids: tuple[str, ...] | None = task_list
-        else:
-            self.task_ids = None
+        if suite not in SUITES:
+            raise ValueError(f'suite must be one of {SUITES}, got {suite!r}')
+        self.suite = suite
+        if tasks is None and suite == 's1':
+            tasks = S1_TASKS
+        self.task_ids = None if tasks is None else tuple(map(str, tasks))
+        if self.task_ids is not None and (not self.task_ids or len(
+                set(self.task_ids)) != len(self.task_ids)):
+            raise ValueError('tasks must be a non-empty unique sequence')
         self.output_dir = Path(output_dir or 'work_dirs/handson/native')
         self.configured_output = output_dir is not None
-        self.action_horizon = validate_action_horizon(action_horizon)
-        self.renders_per_view = validate_renders_per_view(renders_per_view)
-        if (isinstance(max_attempts, bool)
-                or not isinstance(max_attempts, int) or max_attempts < 1):
-            raise ValueError('max_attempts must be a positive int')
-        self.max_attempts = max_attempts
+        self.action_horizon = _bounded_count(action_horizon, 'action_horizon',
+                                             100)
+        self.renders_per_view = _bounded_count(renders_per_view,
+                                               'renders_per_view', 16)
+        self.max_attempts = positive_integer(max_attempts, 'max_attempts')
         if not native_timeout_s > 0:
             raise ValueError('native_timeout_s must be positive')
         self.native_timeout_s = float(native_timeout_s)
@@ -198,20 +189,16 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         self._renderer_gpu: int | None = None
         self.keep_videos = False
 
-        self._lb: Any = None
-        self._plans: dict[str, dict[str, Any]] = {}
         self._evaluator_commit: str | None = None
         self._first_commit: str | None = None
         self._resources = ExitStack()
         self._policy_args: list[str] = []
 
-        self._trial_lock = threading.Lock()
+        self._condition = threading.Condition()
         self._trial: _TrialBridge | None = None
         self._chunk: list[np.ndarray] = []
-        self._chunks_sent = 0
         self._obs: dict[str, Any] = {}
         self.info: dict[str, Any] = {}
-        self.complete = False
 
     def configure_worker(self, worker_id: str, run_id: str) -> None:
         """Record the FluxThemis worker and deployment identifiers."""
@@ -243,19 +230,27 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         if enabled and output_dir and not self.configured_output:
             self.output_dir = Path(output_dir)
 
-    def _selected_plans(self, lb: Any) -> list[dict[str, Any]]:
-        manifest = lb.manifest(TRACK)
-        by_task = {row['task']: row for row in manifest}
+    @cached_property
+    def _lb(self):
+        return check_suite_interfaces()
+
+    @cached_property
+    def _manifest(self):
+        return self._lb.manifest(TRACK)
+
+    @cached_property
+    def _plans(self) -> dict[str, dict[str, Any]]:
         if self.task_ids is not None:
+            by_task = {row['task']: row for row in self._manifest}
             unknown = sorted(set(self.task_ids) - set(by_task))
             if unknown:
                 raise ValueError(f'Unknown HandsOn tasks: {unknown}')
-            return [by_task[t] for t in self.task_ids]
-        if self.suite == 'all':
-            return manifest
-        if self.suite == 's1':
-            return [by_task[t] for t in S1_TASKS]
-        return [row for row in manifest if row['suite'] == self.suite]
+            return {task: by_task[task] for task in self.task_ids}
+        return {
+            row['task']: row
+            for row in self._manifest
+            if self.suite == 'all' or row['suite'] == self.suite
+        }
 
     def validate_layouts(
         self,
@@ -263,12 +258,9 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         overrides: Mapping[str, int] | None = None,
     ) -> dict[str, int]:
         """Verify selected tasks and trial quotas against the track plan."""
-        from handson.evaluation import leaderboard as lb
-
         overrides = dict(overrides or {})
         counts: dict[str, int] = {}
-        for plan in self._selected_plans(lb):
-            task = plan['task']
+        for task, plan in self._plans.items():
             requested = int(overrides.get(task, episodes_per_task))
             if requested > plan['trials']:
                 raise ValueError(
@@ -279,17 +271,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
 
     def setup(self) -> None:
         """Validate suite interfaces, prepare ``output_dir``, and bind HTTP."""
-        from handson.evaluation import leaderboard as lb
-
-        if getattr(lb, 'PROTOCOL', None) != 'handson-eval-v1' or not all(
-                hasattr(lb, name) for name in _LEADERBOARD_ATTRS):
-            raise RuntimeError(
-                'Incompatible HandsOn evaluation suite; expected '
-                'handson-eval-v1 leaderboard interfaces')
-        self._lb = lb
-        all_plans = lb.manifest(TRACK)
-        self._plans = {row['task']: row for row in all_plans}
-        self._prepare_suite_dir(all_plans)
+        self._prepare_suite_dir()
         self._start_http_server()
 
     def _evaluator_args(self) -> list[str]:
@@ -299,46 +281,42 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             '--history-stride', stride
         ]
 
-    def _prepare_suite_dir(self, all_plans: list[dict[str, Any]]) -> None:
+    def _prepare_suite_dir(self) -> None:
         from handson.evaluation import suite
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         lock_path = self.output_dir / '.suite.lock'
         eval_args = self._evaluator_args()
-        suite_args = SimpleNamespace(
-            track=TRACK, allow_dirty=self.allow_dirty_evaluator)
         with lock_path.open('w') as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            dev_file = self.output_dir / 'DEV_SUITE.json'
-            suite_file = self.output_dir / 'SUITE.json'
-            if self.renders_per_view == NATIVE_RENDERS_PER_VIEW:
-                if dev_file.exists():
-                    raise RuntimeError(
-                        f'{self.output_dir} holds a non-official '
-                        'renders_per_view run; choose a fresh output_dir')
+            official = self.renders_per_view == NATIVE_RENDERS_PER_VIEW
+            conflict = self.output_dir / ('DEV_SUITE.json'
+                                          if official else 'SUITE.json')
+            if conflict.exists():
+                raise RuntimeError(f'{conflict} is incompatible with '
+                                   f'renders_per_view={self.renders_per_view}')
+            if official:
+                args = SimpleNamespace(
+                    track=TRACK, allow_dirty=self.allow_dirty_evaluator)
                 try:
                     identity, evaluators = suite._prepare_run(
-                        self.output_dir, all_plans, suite_args, eval_args)
+                        self.output_dir, self._manifest, args, eval_args)
                 except SystemExit as exc:
                     raise RuntimeError(str(exc)) from exc
                 self._evaluator_commit = identity['git_commit']
                 self._first_commit = evaluators[0]['git_commit']
                 return
 
-            if suite_file.exists():
-                raise RuntimeError(
-                    f'{self.output_dir} holds an official 6-pass SUITE.json; '
-                    'choose a separate output_dir for '
-                    f'renders_per_view={self.renders_per_view}')
-            assert self._lb is not None
-            source = self._lb.identify_source()
-            identity = self._lb.evaluator_identity(source)
+            identity = self._lb.evaluator_identity()
             self._evaluator_commit = identity['git_commit'] or 'dev'
             self._first_commit = self._evaluator_commit
+            dev_file = self.output_dir / 'DEV_SUITE.json'
+            settings = dict(
+                renders_per_view=self.renders_per_view,
+                evaluator_args=eval_args)
             if dev_file.is_file():
                 existing = json.loads(dev_file.read_text())
-                if (existing.get('renders_per_view') != self.renders_per_view
-                        or existing.get('evaluator_args') != eval_args):
+                if any(existing.get(k) != v for k, v in settings.items()):
                     raise RuntimeError(
                         f'{self.output_dir} holds incompatible dev settings')
             else:
@@ -348,9 +326,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                         schema=DEV_RUN_SCHEMA,
                         protocol=self._lb.PROTOCOL,
                         track=TRACK,
-                        renders_per_view=self.renders_per_view,
-                        evaluator_args=eval_args,
-                    ))
+                        **settings))
 
     def _start_http_server(self) -> None:
         if self._policy_args:
@@ -405,51 +381,45 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             ]
 
     def _handle_http_predict(self, raw: bytes) -> tuple[int, bytes]:
-        with self._trial_lock:
+        with self._condition:
             trial = self._trial
-        if trial is None:
-            return 503, b'{"error":"no active trial"}'
-        with np.load(io.BytesIO(raw), allow_pickle=False) as archive:
-            req_index = int(archive['request'])
-            packet = {key: archive[key] for key in ('state', *VIEWS)}
-            packet['prompt'] = str(archive['prompt'].item())
-        # A timed-out HTTP client can retry while its first POST is pending.
-        with trial.post_lock, trial.cond:
-            if trial.aborted:
-                return 503, b'{"error":"trial aborted"}'
-            previous = trial.last_reply
-            if previous is not None and req_index == previous[0]:
-                return 200, previous[1]
-            expected = 0 if previous is None else previous[0] + 1
-            if req_index != expected:
-                return 409, b'{"error":"unexpected request index"}'
-            trial.pending_req = packet
-            trial.cond.notify_all()
-            trial.cond.wait_for(
-                lambda: trial.aborted or trial.last_reply is not previous)
-            if trial.aborted:
-                return 503, b'{"error":"trial aborted"}'
-            return 200, trial.last_reply[1]
+            if trial is None:
+                return 503, b'{"error":"no active trial"}'
+            with np.load(io.BytesIO(raw), allow_pickle=False) as archive:
+                index = int(archive['request'])
+                reply = trial.reply
+                if index == trial.request_index + 1 and (reply is None
+                                                         or reply.done()):
+                    packet = {key: archive[key] for key in ('state', *VIEWS)}
+                    packet['prompt'] = str(archive['prompt'].item())
+                    trial.pending_req = packet
+                    trial.request_index = index
+                    trial.reply = reply = Future()
+                    self._condition.notify()
+                elif index != trial.request_index or reply is None:
+                    return 409, b'{"error":"unexpected request index"}'
+        # A native retry waits on the same reply as the original POST.
+        body = reply.result()
+        if body is None:
+            return 503, b'{"error":"trial aborted"}'
+        return 200, body
 
     def tasks(self) -> list[TaskSpec]:
         """Return selected ``handson-eval-v1`` tasks in canonical order."""
-        assert self._lb is not None
-        return [
-            TaskSpec(plan['task']) for plan in self._selected_plans(self._lb)
-        ]
+        return [TaskSpec(task) for task in self._plans]
 
     def _prepare_candidate(self, task_id: str, candidate: int,
                            seed: int) -> tuple[Path, bool] | CaseRejection:
-        assert self._lb is not None
         lb = self._lb
         folder = lb.trial_dir(self.output_dir, task_id, candidate)
         used = 0
         for attempt in lb.attempt_dirs(self.output_dir, task_id, candidate):
             record = attempt / 'ATTEMPT.json'
-            if not record.is_file():
+            state = lb.attempt_state(attempt) if record.is_file() else None
+            if state in (None, 'complete'):
+                # Recreate attempts left before coordinator acknowledgement.
                 shutil.rmtree(attempt)
                 continue
-            state = lb.attempt_state(attempt)
             if state == lb.SKIPPED:
                 return CaseRejection({
                     'task': task_id,
@@ -458,11 +428,6 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                     'reason': state,
                     'native_output': str(attempt / 'episode'),
                 })
-            if state == 'complete':
-                # Only possible if a prior worker exited between ATTEMPT.json
-                # and coordinator acknowledgement; replace cleanly on retry.
-                shutil.rmtree(attempt)
-                continue
             data = json.loads(record.read_text())
             commit = data.get('evaluator_commit') or self._first_commit
             if (data.get('exit_code') != 'interrupted'
@@ -499,13 +464,12 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         ], env
 
     def _stop_trial(self, *, exit_override: str | None = None) -> int | None:
-        with self._trial_lock:
+        with self._condition:
             trial, self._trial = self._trial, None
-        if trial is None:
-            return None
-        with trial.cond:
-            trial.aborted = True
-            trial.cond.notify_all()
+            if trial is None:
+                return None
+            if trial.reply is not None and not trial.reply.done():
+                trial.reply.set_result(None)
         if trial.proc.poll() is None:
             with suppress(ProcessLookupError):
                 os.killpg(trial.proc.pid, signal.SIGTERM)
@@ -515,33 +479,27 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 with suppress(ProcessLookupError):
                     os.killpg(trial.proc.pid, signal.SIGKILL)
         code = trial.proc.wait()
-        assert self._lb is not None
-        if self._lb.attempt_complete(trial.attempt):
-            cache = trial.episode / 'scene-cache'
-            if cache.exists():
-                shutil.rmtree(cache)
-        attempt_file = trial.attempt / 'ATTEMPT.json'
-        if not attempt_file.exists():
-            atomic_json(
-                attempt_file,
-                dict(
-                    task=trial.task_id,
-                    candidate=trial.candidate,
-                    seed=trial.seed,
-                    evaluator_commit=self._evaluator_commit,
-                    gpu=self._assigned_device or '0',
-                    exit_code=exit_override or code,
-                    wall_seconds=round(time.monotonic() - trial.started, 3),
-                    finished_utc=utc_now()))
+        cache = trial.episode / 'scene-cache'
+        if cache.is_dir() and self._lb.attempt_complete(trial.attempt):
+            shutil.rmtree(cache)
+        atomic_json(
+            trial.attempt / 'ATTEMPT.json',
+            dict(
+                task=trial.task_id,
+                candidate=trial.candidate,
+                seed=trial.seed,
+                evaluator_commit=self._evaluator_commit,
+                gpu=self._assigned_device or '0',
+                exit_code=exit_override or code,
+                wall_seconds=round(time.monotonic() - trial.started, 3),
+                finished_utc=utc_now()))
         return code
 
     def _interruption(self, trial: _TrialBridge,
-                      reason: str | NativeStallError) -> EpisodeInterruption:
+                      reason: str) -> EpisodeInterruption:
         if trial.can_retry:
             return EpisodeInterruption(
-                dict(trial.info, task=trial.task_id, reason=str(reason)))
-        if isinstance(reason, NativeStallError):
-            raise reason
+                dict(trial.info, task=trial.task_id, reason=reason))
         raise RuntimeError(f'HandsOn trial failed after {self.max_attempts} '
                            f'attempts ({reason}): {trial.episode}')
 
@@ -550,7 +508,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
     ) -> dict[str, Any] | EpisodeInterruption | None:
         deadline = time.monotonic() + self.native_timeout_s
         while True:
-            with trial.cond:
+            with self._condition:
                 if trial.pending_req is not None:
                     packet, trial.pending_req = trial.pending_req, None
                     return packet
@@ -559,27 +517,24 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                trial.cond.wait(timeout=min(0.05, remaining))
+                self._condition.wait(timeout=min(0.05, remaining))
         self._stop_trial(exit_override='timeout')
         return self._interruption(
-            trial,
-            NativeStallError(
-                f'HandsOn evaluator stalled for {self.native_timeout_s:g}s: '
-                f'{trial.episode}'))
+            trial, f'HandsOn evaluator stalled for '
+            f'{self.native_timeout_s:g}s: {trial.episode}')
 
-    def _parse_observation(self, packet: Mapping[str, Any]) -> dict[str, Any]:
-        state = np.asarray(packet['state'])
-        if (state.dtype != np.float32 or state.shape != (52, )
-                or not np.isfinite(state).all()):
-            raise ValueError('Invalid measured HandsOn EEF52 state')
-        obs: dict[str, Any] = {'state': state}
+    def _parse_observation(self, packet: dict[str, Any]) -> dict[str, Any]:
+        prompt = packet.pop('prompt')
+        if self.info.setdefault('task_description', prompt) != prompt:
+            self._stop_trial(exit_override='protocol_error')
+            raise ValueError('HandsOn prompt changed mid-episode')
+        _eef52(packet['state'])
         for name in VIEWS:
-            rgb = np.asarray(packet[name])
+            rgb = packet[name]
             width = 854 if name == 'front' else 848
             if rgb.shape != (480, width, 3) or rgb.dtype != np.uint8:
                 raise ValueError(f'Invalid HandsOn RGB frame for {name}')
-            obs[name] = rgb
-        return obs
+        return packet
 
     def reset(
         self,
@@ -592,11 +547,9 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                dict[str, Any]] | CaseRejection | EpisodeInterruption:
         """Launch the candidate trial and return its initial observation."""
         del environment_seed
-        assert self._lb is not None
         self._stop_trial(exit_override='interrupted')
-        self.complete = False
-        self._chunk = []
-        self._chunks_sent = 0
+        self.info = {}
+        self._chunk.clear()
 
         plan = self._plans.get(task.task_id)
         if plan is None:
@@ -617,7 +570,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         attempt, can_retry = prepared
         episode_dir = attempt / 'episode'
         cmd, env = self._build_command(task.task_id, seed, episode_dir)
-        with self._trial_lock, (attempt / 'console.txt').open('w') as console:
+        with self._condition, (attempt / 'console.txt').open('w') as console:
             proc = subprocess.Popen(
                 cmd,
                 stdout=console,
@@ -640,40 +593,30 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                     dict(trial.info, task=task.task_id, reason=state))
             return self._interruption(trial, state)
 
+        self.info = trial.info
         self._obs = self._parse_observation(packet)
-        self.info = dict(trial.info, task_description=packet['prompt'])
         return self._obs, self.info.copy()
 
     def step(self,
              action: Any) -> StepResult | CaseRejection | EpisodeInterruption:
         """Buffer ``action_horizon`` commands and dispatch one chunk."""
-        cmd = np.asarray(action)
-        if cmd.dtype != np.float32 or cmd.shape != (
-                52, ) or not np.isfinite(cmd).all():
-            raise ValueError('Expected a finite float32 HandsOn action [52]')
-        with self._trial_lock:
-            trial = self._trial
-        if trial is None:
+        trial = self._trial
+        if trial is None or trial.reply is None:
             raise RuntimeError('step() called without an active HandsOn trial')
 
-        self._chunk.append(cmd)
+        self._chunk.append(_eef52(action))
         if len(self._chunk) < self.action_horizon:
             return StepResult(self._obs, info=self.info, executed_steps=0)
 
         body = json.dumps({'actions': np.stack(self._chunk).tolist()}).encode()
         self._chunk.clear()
-        with trial.cond:
-            trial.last_reply = (self._chunks_sent, body)
-            trial.cond.notify_all()
-        self._chunks_sent += 1
+        with self._condition:
+            trial.reply.set_result(body)
 
         packet = self._wait_for_packet(trial)
         if isinstance(packet, EpisodeInterruption):
             return packet
         if packet is not None:
-            if packet['prompt'] != self.info['task_description']:
-                self._stop_trial(exit_override='protocol_error')
-                raise ValueError('HandsOn prompt changed mid-episode')
             self._obs = self._parse_observation(packet)
             return StepResult(
                 self._obs, info=self.info, executed_steps=self.action_horizon)
@@ -691,13 +634,9 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                                    trial.episode_index, trial.candidate)
         result = json.loads((episode_dir / 'RESULT.json').read_text())
         steps = result.get('steps')
-        low = (self._chunks_sent - 1) * self.action_horizon
-        high = self._chunks_sent * self.action_horizon
-        if (not isinstance(steps, int) or isinstance(steps, bool)
-                or not low < steps <= high
-                or result.get('complete_evaluation_episode') is not True
-                or result.get('counts_as_formal_trial') is not True
-                or type(result.get('success')) is not bool):
+        low = trial.request_index * self.action_horizon
+        if type(steps
+                ) is not int or not low < steps <= low + self.action_horizon:
             raise ValueError(f'Incomplete HandsOn result: {episode_dir}')
         final = json.loads((episode_dir / 'FINAL_STATE.json').read_text())
         observation: dict[str, Any] = {
@@ -717,7 +656,6 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         if row['status'] != 'scored':
             self.info['native_trial_reason'] = row['reason']
         timeout = reason in ('native_horizon', 'native_truncated')
-        self.complete = True
         return StepResult(
             observation,
             reward=float(result['native_return']['reward']),
@@ -736,7 +674,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         self._stop_trial(exit_override='interrupted')
         if termination_reason in ('case_rejected', 'interrupted'):
             return {}
-        if not self.complete:
+        if 'native_trial_status' not in self.info:
             raise RuntimeError('No validated HandsOn result: '
                                f"{self.info.get('native_output')}")
         episode_dir = Path(self.info['native_output'])

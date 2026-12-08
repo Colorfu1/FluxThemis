@@ -4,21 +4,14 @@ simulator:
   python: ${HANDSON_PYTHON}
   config: openwam.py
   gpu_ids: [0]
-  workers_per_gpu: 1
   scheduling: dynamic
   task: t24_place_ball_in_bowl  # Used when neither --smoke nor --full is given.
   episodes: 1
   episode_timeout_s: 7200
   save_videos: false
-  coordinator_port: 15558  # Next port is reserved for simulator torchrun.
 model:
   host: 127.0.0.1
   port: 15555
-  wait_seconds: 1800
   result_dir: null
-  expected_workers: null
 run:
   output_root: ../../work_dirs/handson
-  max_minutes: 0
-resume:
-  from_dir: null

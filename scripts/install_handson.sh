@@ -31,4 +31,5 @@ fetch_release() {
 
 "$HANDSON_PYTHON" -m pip install -c "$HANDSON_ROOT/requirements/simulator-constraints.txt" \
     -e "$HANDSON_ROOT/handson" -e "$repo_root" "h5py>=3.10,<4"
-"$HANDSON_PYTHON" "$repo_root/scripts/preflight/handson.py"
+PYTHONPATH="$repo_root/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+    "$HANDSON_PYTHON" -m preflight.environment "$repo_root/configs/handson/openwam.py"

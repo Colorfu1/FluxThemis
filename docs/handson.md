@@ -20,9 +20,6 @@ export HANDSON_ROOT=/path/to/HandsOn
 bash scripts/install_handson.sh
 ```
 
-See the upstream HandsOn installation documentation for NVIDIA driver and
-Isaac Sim prerequisites.
-
 ## 2. Running evaluation
 
 From the FluxVLA checkout on the model host, start the HandsOn OpenWAM-E2
@@ -40,10 +37,9 @@ front-camera EEF58. FluxVLA returns 32 absolute, denormalized EEF58 targets.
 FluxThemis restores world positions, wrist rotation vectors and right-first
 finger order, then executes the first 16 EEF52 targets before replanning.
 
-Edit `model.host` / `model.port` and `simulator.gpu_ids` in
-[configs/handson/remote.yaml](../configs/handson/remote.yaml), which points to
-[configs/handson/openwam.py](../configs/handson/openwam.py) (16 executed EEF52
-steps per replan):
+Set `model.host`, `model.port`, and `simulator.gpu_ids` in
+[configs/handson/remote.yaml](../configs/handson/remote.yaml). The evaluation
+settings are in [configs/handson/openwam.py](../configs/handson/openwam.py).
 
 ```bash
 # Dry-run config check (CPU only)
@@ -56,9 +52,11 @@ bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --smoke
 bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full
 ```
 
-- Add `--save-videos` to retain the native three-view MP4 recordings under
-  `<run_dir>/native`, and `--resume <previous_run_dir>` to continue an
-  interrupted run into the same `<first_run_dir>/native` suite directory.
+- Add `--save-videos` to keep the three-view MP4s under `<run_dir>/native`.
+- To enable resume, set `model.result_dir` to the service directory containing
+  `model_identity.json` before the first run. Use `--resume <previous_run_dir>`
+  with the same evaluation settings to continue in the original native
+  suite directory.
 - Multiple simulator GPUs can be listed in `simulator.gpu_ids`; each worker
   routes Vulkan rendering to its assigned physical GPU and coordinates
   candidate trials into `<run_dir>/native`.

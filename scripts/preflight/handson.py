@@ -21,9 +21,10 @@ def check_denoiser(path=OPTIX_WEIGHTS):
 
 def check_environment():
     """Verify the installed simulator, suite interfaces and assets."""
-    from handson.evaluation import leaderboard, suite
     from handson.robots.assets import PACKAGE_ROOT, require_benchmark_assets
     from handson.sim.isaaclab.render_assets import validate_assets
+
+    from fluxthemis.environments.sim.handson import check_suite_interfaces
 
     if sys.version_info[:2] != (3, 11):
         raise RuntimeError('HandsOn PhysX requires Python 3.11')
@@ -37,15 +38,7 @@ def check_environment():
     if shutil.which('ffmpeg') is None:
         raise RuntimeError('HandsOn requires ffmpeg on PATH')
     denoiser = check_denoiser()
-    required_lb = ('manifest', 'public_seed', 'trial_dir', 'attempt_dirs',
-                   'attempt_complete', 'attempt_state', 'collect_row', 'score')
-    required_suite = ('_prepare_run', '_summarize', 'run_record')
-    if (getattr(leaderboard, 'PROTOCOL', None) != 'handson-eval-v1'
-            or not all(hasattr(leaderboard, name) for name in required_lb)
-            or not all(hasattr(suite, name) for name in required_suite)):
-        raise RuntimeError(
-            'Incompatible HandsOn evaluation suite; install a compatible '
-            'version with scripts/install_handson.sh')
+    check_suite_interfaces()
     require_benchmark_assets()
     roots = {'assets': str(PACKAGE_ROOT / 'assets')}
     rendering = validate_assets()
@@ -60,12 +53,3 @@ def check_environment():
         coverage='Python and simulator package versions; '
         'OptiX denoiser weights; suite protocol interfaces; '
         'assets hashed by recovery; not repository sources')
-
-
-if __name__ == '__main__':
-    import json
-
-    # A direct script invocation puts this handson.py ahead of the package.
-    if sys.path and sys.path[0] == str(Path(__file__).resolve().parent):
-        sys.path.pop(0)
-    print(json.dumps(check_environment()))

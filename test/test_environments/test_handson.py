@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
@@ -14,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -36,124 +36,58 @@ from fluxthemis.transports.zmq_protocol import (decode_frame, decode_header,
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _make_fake_leaderboard(tasks=('t24_place_ball_in_bowl', )):
-    """Build a lightweight ``handson.evaluation.leaderboard`` stub."""
-    commit = 'a' * 40
-    proto_hashes = {'evaluation/leaderboard.py': 'b' * 64}
-
-    def public_seed(task, candidate):
-        raw = hashlib.sha256(f'{task}:{int(candidate)}'.encode()).digest()
-        return int.from_bytes(raw[:4], 'big') & 0x7FFFFFFF
-
-    def manifest(track):
-        assert track == 'multi_task'
-        rows = []
-        for name in tasks:
-            suite = 'transfer' if name.startswith('eval_') else 'core'
-            trials = 50 if suite == 'transfer' else 100
-            rows.append({
-                'protocol': 'handson-eval-v1',
-                'track': 'multi_task',
-                'task': name,
-                'suite': suite,
-                'trials': trials,
-                'max_candidates': 2 * trials,
-            })
-        return rows
-
-    def manifest_sha256(rows):
-        text = '\n'.join(
-            json.dumps(r, sort_keys=True, separators=(',', ':')) for r in rows)
-        return hashlib.sha256(text.encode()).hexdigest()
+def _install_fake_handson(monkeypatch, tasks=('t24_place_ball_in_bowl', )):
+    """Supply the native suite calls exercised by the adapter."""
+    plans = [
+        dict(
+            task=task,
+            suite='transfer' if task.startswith('eval_') else 'core',
+            trials=100,
+            max_candidates=200) for task in tasks
+    ]
 
     def trial_dir(run, task, candidate):
-        return Path(run) / 'trials' / task / f'{int(candidate):03d}'
+        return run / 'trials' / task / f'{candidate:03d}'
 
     def attempt_dirs(run, task, candidate):
-        folder = trial_dir(run, task, candidate)
-        if not folder.is_dir():
-            return []
-        return sorted(
-            p for p in folder.glob('attempt_[0-9][0-9]') if p.is_dir())
+        return sorted(trial_dir(run, task, candidate).glob('attempt_*'))
 
-    def attempt_complete(path):
-        ep = Path(path) / 'episode'
-        return (ep /
-                'RESULT.json').is_file() and not (ep / 'ERROR.json').exists()
-
-    def attempt_state(path):
-        if attempt_complete(path):
+    def attempt_state(attempt):
+        episode = attempt / 'episode'
+        if (episode / 'RESULT.json').is_file():
             return 'complete'
-        ep = Path(path) / 'episode'
-        err_file = ep / 'ERROR.json'
-        if err_file.is_file():
-            err = json.loads(err_file.read_text()).get('error', '')
-            if str(err).startswith('RecordingOriginStabilityError(') and not (
-                    ep / 'RECORDING_ORIGIN.json').exists():
-                return 'reset_rejected'
+        error = episode / 'ERROR.json'
+        message = error.read_text() if error.is_file() else ''
+        if 'RecordingOriginStabilityError' in message:
+            return 'reset_rejected'
         return 'error'
 
-    def collect_row(run, plan, trial, candidate):
-        path, = attempt_dirs(run, plan['task'], candidate)
-        result = json.loads((path / 'episode' / 'RESULT.json').read_text())
-        return dict(status='scored', success=result['success'])
-
-    return SimpleNamespace(
+    identity = dict(git_commit='fixture')
+    lb = SimpleNamespace(
         PROTOCOL='handson-eval-v1',
-        PROTOCOL_FILE_SHA256=proto_hashes,
         SKIPPED='reset_rejected',
-        protocol_file_hashes=lambda: dict(proto_hashes),
-        identify_source=lambda: {
-            'git_commit': commit,
-            'git_dirty': False,
-            'check': 'git',
-            'mismatched': [],
-        },
-        evaluator_identity=lambda source=None: {
-            'protocol': 'handson-eval-v1',
-            'git_commit': commit,
-            'git_dirty': False,
-            'protocol_files': dict(proto_hashes),
-        },
-        manifest=manifest,
-        manifest_sha256=manifest_sha256,
-        public_seed=public_seed,
+        evaluator_identity=Mock(return_value=identity),
+        manifest=Mock(return_value=plans),
+        public_seed=lambda task, candidate: 1000 + candidate,
         trial_dir=trial_dir,
         attempt_dirs=attempt_dirs,
-        attempt_complete=attempt_complete,
         attempt_state=attempt_state,
-        collect_row=collect_row,
+        attempt_complete=lambda attempt: attempt_state(attempt) == 'complete',
+        collect_row=Mock(return_value=dict(status='scored', success=True)),
+        score=Mock(),
     )
 
-
-def _install_fake_handson(monkeypatch, tasks=('t24_place_ball_in_bowl', )):
-    lb = _make_fake_leaderboard(tasks)
-
-    def _prepare_run(output, plans, args, passthrough):
-        output = Path(output)
-        output.mkdir(parents=True, exist_ok=True)
-        identity = lb.evaluator_identity(lb.identify_source())
-        suite_file = output / 'SUITE.json'
-        suite_file.write_text(
-            json.dumps({
-                'schema': 'handson_suite_run_v2',
-                'protocol': lb.PROTOCOL,
-                'track': args.track,
-                'manifest_sha256': lb.manifest_sha256(plans),
-                'evaluator_args': list(passthrough),
-                'evaluators': [identity],
-            }))
-        (output / 'MANIFEST.jsonl').write_text(''.join(
-            json.dumps(p, sort_keys=True) + '\n' for p in plans))
+    def prepare_run(output, manifest, args, evaluator_args):
+        assert manifest == plans and args.track == 'multi_task'
+        (output / 'SUITE.json').touch()
+        (output / 'MANIFEST.jsonl').touch()
         return identity, [identity]
 
-    suite = SimpleNamespace(_prepare_run=_prepare_run)
-    eval_pkg = SimpleNamespace(leaderboard=lb, suite=suite)
+    suite = SimpleNamespace(_prepare_run=prepare_run)
+    evaluation = SimpleNamespace(leaderboard=lb, suite=suite)
     monkeypatch.setitem(sys.modules, 'handson',
-                        SimpleNamespace(evaluation=eval_pkg))
-    monkeypatch.setitem(sys.modules, 'handson.evaluation', eval_pkg)
-    monkeypatch.setitem(sys.modules, 'handson.evaluation.leaderboard', lb)
-    monkeypatch.setitem(sys.modules, 'handson.evaluation.suite', suite)
+                        SimpleNamespace(evaluation=evaluation))
+    monkeypatch.setitem(sys.modules, 'handson.evaluation', evaluation)
     return lb
 
 
@@ -192,13 +126,14 @@ def _parse_cli_args(cmd: list[str]) -> dict[str, str]:
     return parsed
 
 
-@pytest.mark.parametrize('valid_receipt', [True, False])
+@pytest.mark.parametrize('receipt_error',
+                         [None, 'wrong seed', 'not a formal trial'])
 def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path,
-                                                      valid_receipt):
-    lb = _install_fake_handson(monkeypatch, ('t24_place_ball_in_bowl', ))
-    if not valid_receipt:
-        lb.collect_row = lambda *args: dict(
-            status='invalid', success=None, reason='wrong seed')
+                                                      receipt_error):
+    lb = _install_fake_handson(monkeypatch)
+    if receipt_error:
+        lb.collect_row.return_value = dict(
+            status='invalid', success=None, reason=receipt_error)
     cfg = Config.fromfile(REPO_ROOT / 'configs/handson/openwam.py').themis
     horizon = cfg.evaluation.environment.action_horizon
     total_native_steps = 21  # 1 full chunk (16) + early stop after 5 steps
@@ -211,6 +146,8 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path,
     def fake_popen(cmd, stdout, stderr, env, start_new_session):
         assert cmd[1:3] == ['-m', 'handson.evaluation']
         opts = _parse_cli_args(cmd)
+        assert opts['--seed'] == str(
+            lb.public_seed('t24_place_ball_in_bowl', 0))
         assert opts['--action-horizon'] == str(horizon)
         assert opts['--render-stride'] == str(horizon)
         output = Path(opts['--output'])
@@ -255,7 +192,8 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path,
                 json.dumps({
                     'steps': total_native_steps,
                     'complete_evaluation_episode': True,
-                    'counts_as_formal_trial': True,
+                    'counts_as_formal_trial': receipt_error
+                    != 'not a formal trial',
                     'native_return': {
                         'reward': 1.0
                     },
@@ -327,9 +265,10 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path,
         )
         assert len(results) == 1
         res = results[0]
-        assert res.success is valid_receipt
-        if not valid_receipt:
-            assert res.info['native_trial_reason'] == 'wrong seed'
+        assert res.success is (receipt_error is None)
+        if receipt_error:
+            assert res.info['native_trial_status'] == 'invalid'
+            assert res.info['native_trial_reason'] == receipt_error
         assert res.steps == total_native_steps
         assert res.model_calls == 2
         assert res.info['native_steps'] == total_native_steps
@@ -360,7 +299,7 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch, tmp_path,
 ])
 def test_handson_rejection_and_retry_outcomes(monkeypatch, tmp_path, failure,
                                               message, exit_code):
-    lb = _install_fake_handson(monkeypatch, ('t24_place_ball_in_bowl', ))
+    lb = _install_fake_handson(monkeypatch)
 
     outcomes = iter(['reject', failure, failure])
     popen = subprocess.Popen
@@ -425,12 +364,14 @@ def test_handson_rejection_and_retry_outcomes(monkeypatch, tmp_path, failure,
 
 
 def test_dev_renders_per_view_and_gpu_routing(monkeypatch, tmp_path):
-    _install_fake_handson(monkeypatch, handson.S1_TASKS)
+    lb = _install_fake_handson(monkeypatch, (*handson.S1_TASKS, 'other'))
+    lb.evaluator_identity.return_value = dict(git_dirty=True, git_commit=None)
 
     env = handson.HandsOnEnvironment(
         suite='s1',
         output_dir=tmp_path / 'dev',
         renders_per_view=3,
+        allow_dirty_evaluator=True,
     )
     env.configure_simulator_device('2')
     env.setup()
@@ -438,6 +379,10 @@ def test_dev_renders_per_view_and_gpu_routing(monkeypatch, tmp_path):
         assert (tmp_path / 'dev' / 'DEV_SUITE.json').is_file()
         assert not (tmp_path / 'dev' / 'SUITE.json').exists()
         assert [t.task_id for t in env.tasks()] == list(handson.S1_TASKS)
+        assert env.validate_layouts(20) == dict.fromkeys(handson.S1_TASKS, 200)
+        with pytest.raises(ValueError, match='exceeding planned'):
+            env.validate_layouts(101)
+        lb.manifest.assert_called_once_with('multi_task')
         cmd, child_env = env._build_command('t24_place_ball_in_bowl', 42,
                                             tmp_path / 'ep')
         # Exercise the actual -m supervisor and nested worker entry points.
@@ -491,7 +436,7 @@ def test_dev_renders_per_view_and_gpu_routing(monkeypatch, tmp_path):
 
     official = handson.HandsOnEnvironment(
         output_dir=tmp_path / 'dev', renders_per_view=6)
-    with pytest.raises(RuntimeError, match='non-official'):
+    with pytest.raises(RuntimeError, match='DEV_SUITE.json'):
         official.setup()
 
 
@@ -610,11 +555,8 @@ def test_handson_scoring_passes_the_selected_trial_plan(monkeypatch):
 def test_handson_remote_config_modes(monkeypatch):
     monkeypatch.setenv('HANDSON_PYTHON', sys.executable)
     monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
-    sys.path.insert(0, str(REPO_ROOT / 'scripts'))
-    try:
-        from evaluation.config import load_config
-    finally:
-        sys.path.pop(0)
+    monkeypatch.syspath_prepend(str(REPO_ROOT / 'scripts'))
+    from evaluation.config import load_config
     remote = REPO_ROOT / 'configs' / 'handson' / 'remote.yaml'
 
     smoke = load_config(remote, mode='smoke')
@@ -647,48 +589,32 @@ def test_handson_remote_config_modes(monkeypatch):
     assert s1['config'].themis.evaluation.environment.renders_per_view == 3
 
 
-def test_preflight_denoiser_and_import_isolation(tmp_path):
+def test_preflight_denoiser_and_import_isolation(tmp_path, monkeypatch):
     package = tmp_path / 'handson'
     package.mkdir()
     (package / '__init__.py'
      ).write_text('raise SystemExit("loaded fixture HandsOn package")\n')
-    script = REPO_ROOT / 'scripts' / 'preflight' / 'handson.py'
-    result = subprocess.run([sys.executable, str(script)],
-                            env=dict(os.environ, PYTHONPATH=str(tmp_path)),
-                            cwd=tmp_path,
-                            capture_output=True,
-                            text=True)
+    # Run the installer's preflight with an existing checkout and a pip stub.
+    checkout = tmp_path / 'checkout'
+    checkout.mkdir()
+    (tmp_path / 'pip.py').touch()
+    scripts = REPO_ROOT / 'scripts'
+    result = subprocess.run(
+        ['bash', str(scripts / 'install_handson.sh')],
+        env=dict(
+            os.environ,
+            HANDSON_ROOT=str(checkout),
+            HANDSON_PYTHON=sys.executable,
+            PYTHONPATH=os.pathsep.join(map(str, (tmp_path, REPO_ROOT)))),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True)
     assert result.stderr.strip() == 'loaded fixture HandsOn package'
 
-    sys.path.insert(0, str(REPO_ROOT / 'scripts'))
-    try:
-        from preflight.handson import check_denoiser
-    finally:
-        sys.path.pop(0)
+    monkeypatch.syspath_prepend(str(scripts))
+    from preflight.handson import check_denoiser
     weights = tmp_path / 'nvoptix.bin'
     with pytest.raises(RuntimeError, match='OptiX denoiser'):
         check_denoiser(weights)
     weights.write_bytes(b'weights')
     assert check_denoiser(weights) == str(weights)
-
-
-def test_allow_dirty_evaluator_with_modified_checkout(monkeypatch, tmp_path):
-    lb = _install_fake_handson(monkeypatch)
-    lb.identify_source = lambda: {
-        'git_commit': 'deadbeef',
-        'git_dirty': True,
-        'check': 'git',
-        'mismatched': ['handson/evaluation/cameras.py'],
-    }
-    env = handson.HandsOnEnvironment(
-        suite='s1',
-        output_dir=tmp_path / 'dirty_dev',
-        action_horizon=16,
-        renders_per_view=3,
-        allow_dirty_evaluator=True,
-    )
-    env.setup()
-    try:
-        assert (tmp_path / 'dirty_dev' / 'DEV_SUITE.json').is_file()
-    finally:
-        env.close()

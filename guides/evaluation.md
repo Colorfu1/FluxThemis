@@ -21,9 +21,6 @@ bash scripts/distributed_model.sh --fluxvla-root /path/to/FluxVLA \
 模型种类由模型配置决定；checkpoint、tokenizer、statistics 和预处理均在模型端准备。
 
 RoboTwin 的 predict 和 sim 启动示例见 [RoboTwin 文档](../docs/robotwin.md)。
-HandsOn 的安装、官方 `handson-eval-v1` `multi_task` 榜单评测（`--full` 默认 6 遍渲染，
-共 66 个任务 5,800 局）以及 3 遍渲染的 `s1`/`s2` 开发子集参数见
-[HandsOn 文档](../docs/handson.md)。
 
 仿真端运行统一入口：
 
@@ -49,9 +46,8 @@ bash scripts/run_evaluation.sh \
 - `--cfg-options KEY=VALUE ...` 只覆盖 `themis.evaluation` / `themis.transport`。
   模型配置覆盖项应传给模型命令。
 - `--smoke` 对 LIBERO 选择 task 0，对 RoboDojo 选择 `put_bottles_into_dustbin`，
-  对 HandsOn 选择 `t24_place_ball_in_bowl`，对 RoboTwin 选择当前设置的
-  `adjust_bottle`（all 使用 clean），局数等于 sim 进程数乘以环境配置的
-  `num_envs`（默认 1）。
+  对 RoboTwin 选择当前设置的 `adjust_bottle`（all 使用 clean），局数等于 sim 进程数
+  乘以环境配置的 `num_envs`（默认 1）。
   `--full` 选择全部任务，保留 Python 配置的逐任务配额。
 - `--config` 可传多份配置，依次连接已启动的模型。若配置需要不同 checkpoint，
   用户应分别启动对应模型并分次评测，入口不会自动更换权重。
@@ -117,7 +113,7 @@ slot 继续运行。如果原生 reset 或动作执行因可恢复异常中断�
   `step_batch(actions)` 和 `finalize_episode(slot, ...)`；slot 必须显式传入。
   只实现 scalar reset/step 的旧环境继承 `SingleEnvironmentAdapter`，由它转换为
   长度为 1 的 batch，并将原 scalar `render()` 改名为 `_render()`。
-  HandsOn、LIBERO、RoboTwin、RoboCasa、Gymnasium 和 mock 使用该适配器。
+  LIBERO、RoboTwin、RoboCasa、Gymnasium 和 mock 使用该适配器。
   RoboDojo 和 RoboLab 直接实现 batch 接口，支持单个 worker 内的多个场景。
 - reset 输入是长度为 `num_envs` 的列表，活动 slot 是 `EnvironmentResetRequest`，
   包含任务、episode index、环境 seed 和 case index。输出按 slot 返回
@@ -167,18 +163,18 @@ bash scripts/distributed_eval.sh --config /path/to/evaluation.py \
 `NPROC_PER_NODE` 若显式指定，应等于可见 GPU 数 × workers-per-gpu。
 
 所有 shell 使用当前 Python，可通过 `FLUXTHEMIS_PYTHON` / `FLUXVLA_PYTHON`
-指定解释器，不自动激活 Conda。预检按环境类型选择。HandsOn 检查原生 `handson-eval-v1`
-协议、Isaac Sim/Lab、OptiX 降噪权重及基准资产。阶段、事件、资源采样、结果与恢复使用公共模块。
+指定解释器，不自动激活 Conda。RoboDojo 的 Isaac/资产预检和 LIBERO 的环境检查
+按配置中的环境类型选择；阶段、事件、资源采样、结果与恢复使用公共模块。
 
 ## 脚本目录
 
 `scripts/` 顶层保留启动、安装等命令。内部辅助模块按职责放入子目录：
 
 - `scripts/evaluation/`：配置、进度、GPU/CPU 监控、进程管理和恢复。
-- `scripts/preflight/` 包含仿真环境、资产、layout 和各基准的专有检查。
+- `scripts/preflight/`：仿真环境、资产和 layout 预检查，以及 RoboDojo / RoboTwin 专有检查。
 - `scripts/robotwin/`：RoboTwin 原生依赖辅助工具，由安装和预检入口调用。
 
-HandsOn、LIBERO、RoboCasa、RoboDojo 与 RoboTwin 共用上述顶层评测和预检入口。
+评测和预检入口由 LIBERO、RoboCasa、RoboDojo 与 RoboTwin 共用；使用时仍执行上面的顶层命令。
 
 ## 进度和结果
 

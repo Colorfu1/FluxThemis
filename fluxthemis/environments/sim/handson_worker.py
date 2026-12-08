@@ -6,7 +6,7 @@ import sys
 from unittest.mock import patch
 
 from .handson import (_NATIVE_MODULE, _RENDERER_GPU_ENV, _RENDERS_ENV,
-                      NATIVE_RENDERS_PER_VIEW, validate_renders_per_view)
+                      NATIVE_RENDERS_PER_VIEW)
 
 
 class _WorkerSubprocess:
@@ -57,8 +57,7 @@ def main():
 
     from handson.evaluation import cameras, task_contracts
 
-    passes = validate_renders_per_view(
-        int(os.environ.get(_RENDERS_ENV, NATIVE_RENDERS_PER_VIEW)))
+    passes = int(os.environ[_RENDERS_ENV])
     if passes != NATIVE_RENDERS_PER_VIEW:
         _set_camera_passes(cameras, passes)
     gpu = os.environ.get(_RENDERER_GPU_ENV)

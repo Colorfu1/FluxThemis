@@ -67,10 +67,8 @@ task selection and compatibility notes.
 For RoboLab, see [RoboLab remote evaluation](docs/robolab.md) for the official
 simulator installer and single-environment remote configuration.
 
-For HandsOn, see [HandsOn evaluation](docs/handson.md) for Isaac Sim 5.1
-setup with [scripts/install_handson.sh](scripts/install_handson.sh) and
-running official `handson-eval-v1` evaluation through
-`scripts/run_evaluation.sh`.
+See [HandsOn evaluation](docs/handson.md) for Isaac Sim 5.1 setup and
+OpenWAM-E2 benchmark commands.
 
 Each simulator installer installs the FluxThemis package into its target
 environment. A separate core environment is not required for evaluation.
@@ -332,5 +330,5 @@ pytest -q
 pre-commit run --all-files
 ```
 
-See [HandsOn](docs/handson.md), [LIBERO](docs/libero.md), [RoboCasa](docs/robocasa.md),
+See [LIBERO](docs/libero.md), [RoboCasa](docs/robocasa.md),
 [RoboDojo](docs/robodojo.md), and [RoboTwin](docs/robotwin.md).
