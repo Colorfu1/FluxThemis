@@ -101,7 +101,9 @@ class _TrialBridge:
     started: float = field(default_factory=time.monotonic)
     pending_req: dict[str, Any] | None = None
     request_index: int = -1
-    reply: Future[bytes | None] | None = None
+    reply: Future[tuple[int, bytes]] | None = None
+    observation: dict[str, Any] = field(default_factory=dict)
+    actions: list[list[float]] = field(default_factory=list)
 
     @property
     def episode(self) -> Path:
@@ -196,8 +198,6 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
 
         self._condition = threading.Condition()
         self._trial: _TrialBridge | None = None
-        self._chunk: list[np.ndarray] = []
-        self._obs: dict[str, Any] = {}
         self.info: dict[str, Any] = {}
 
     def configure_worker(self, worker_id: str, run_id: str) -> None:
@@ -360,10 +360,10 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 self._respond(*predict(self.rfile.read(length)))
 
         with ExitStack() as stack:
-            folder = stack.enter_context(
-                tempfile.TemporaryDirectory(prefix='handson-meta-'))
-            path = Path(folder) / 'policy_metadata.json'
-            path.write_bytes(metadata)
+            metadata_file = stack.enter_context(
+                tempfile.NamedTemporaryFile(suffix='.json'))
+            metadata_file.write(metadata)
+            metadata_file.flush()
             server = stack.enter_context(
                 ThreadingHTTPServer(('127.0.0.1', 0), _Handler))
             thread = threading.Thread(
@@ -376,8 +376,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             self._resources = stack.pop_all()
             self._policy_args = [
                 '--policy-url', f'http://127.0.0.1:{server.server_port}',
-                '--policy-metadata',
-                str(path)
+                '--policy-metadata', metadata_file.name
             ]
 
     def _handle_http_predict(self, raw: bytes) -> tuple[int, bytes]:
@@ -399,10 +398,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 elif index != trial.request_index or reply is None:
                     return 409, b'{"error":"unexpected request index"}'
         # A native retry waits on the same reply as the original POST.
-        body = reply.result()
-        if body is None:
-            return 503, b'{"error":"trial aborted"}'
-        return 200, body
+        return reply.result()
 
     def tasks(self) -> list[TaskSpec]:
         """Return selected ``handson-eval-v1`` tasks in canonical order."""
@@ -469,7 +465,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             if trial is None:
                 return None
             if trial.reply is not None and not trial.reply.done():
-                trial.reply.set_result(None)
+                trial.reply.set_result((503, b'{"error":"trial aborted"}'))
         if trial.proc.poll() is None:
             with suppress(ProcessLookupError):
                 os.killpg(trial.proc.pid, signal.SIGTERM)
@@ -503,25 +499,39 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         raise RuntimeError(f'HandsOn trial failed after {self.max_attempts} '
                            f'attempts ({reason}): {trial.episode}')
 
-    def _wait_for_packet(
-            self, trial: _TrialBridge
-    ) -> dict[str, Any] | EpisodeInterruption | None:
+    def _next_transition(
+        self, trial: _TrialBridge
+    ) -> StepResult | CaseRejection | EpisodeInterruption:
+        """Wait for the next observation, native exit or request timeout."""
         deadline = time.monotonic() + self.native_timeout_s
-        while True:
-            with self._condition:
-                if trial.pending_req is not None:
-                    packet, trial.pending_req = trial.pending_req, None
-                    return packet
-                if trial.proc.poll() is not None:
-                    return None
+        with self._condition:
+            while trial.pending_req is None and trial.proc.poll() is None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._condition.wait(timeout=min(0.05, remaining))
-        self._stop_trial(exit_override='timeout')
-        return self._interruption(
-            trial, f'HandsOn evaluator stalled for '
-            f'{self.native_timeout_s:g}s: {trial.episode}')
+            packet, trial.pending_req = trial.pending_req, None
+        if packet is not None:
+            trial.observation = self._parse_observation(packet)
+            steps = 0 if trial.request_index == 0 else self.action_horizon
+            return StepResult(
+                trial.observation, info=self.info, executed_steps=steps)
+        if trial.proc.poll() is None:
+            self._stop_trial(exit_override='timeout')
+            return self._interruption(
+                trial, f'HandsOn evaluator stalled for '
+                f'{self.native_timeout_s:g}s: {trial.episode}')
+
+        code = self._stop_trial()
+        if trial.request_index < 0:
+            state = self._lb.attempt_state(trial.attempt)
+            if state == self._lb.SKIPPED:
+                return CaseRejection(
+                    dict(trial.info, task=trial.task_id, reason=state))
+            return self._interruption(trial, state)
+        if code != 0 or not self._lb.attempt_complete(trial.attempt):
+            return self._interruption(trial, f'exit_code={code}')
+        return self._completed_trial(trial)
 
     def _parse_observation(self, packet: dict[str, Any]) -> dict[str, Any]:
         prompt = packet.pop('prompt')
@@ -549,7 +559,6 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         del environment_seed
         self._stop_trial(exit_override='interrupted')
         self.info = {}
-        self._chunk.clear()
 
         plan = self._plans.get(task.task_id)
         if plan is None:
@@ -582,20 +591,11 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                                  attempt, can_retry, proc)
             self._trial = trial
 
-        packet = self._wait_for_packet(trial)
-        if isinstance(packet, EpisodeInterruption):
-            return packet
-        if packet is None:
-            self._stop_trial()
-            state = self._lb.attempt_state(attempt)
-            if state == self._lb.SKIPPED:
-                return CaseRejection(
-                    dict(trial.info, task=task.task_id, reason=state))
-            return self._interruption(trial, state)
-
         self.info = trial.info
-        self._obs = self._parse_observation(packet)
-        return self._obs, self.info.copy()
+        first = self._next_transition(trial)
+        if isinstance(first, StepResult):
+            return first.observation, self.info.copy()
+        return first
 
     def step(self,
              action: Any) -> StepResult | CaseRejection | EpisodeInterruption:
@@ -604,27 +604,17 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         if trial is None or trial.reply is None:
             raise RuntimeError('step() called without an active HandsOn trial')
 
-        self._chunk.append(_eef52(action))
-        if len(self._chunk) < self.action_horizon:
-            return StepResult(self._obs, info=self.info, executed_steps=0)
-
-        body = json.dumps({'actions': np.stack(self._chunk).tolist()}).encode()
-        self._chunk.clear()
-        with self._condition:
-            trial.reply.set_result(body)
-
-        packet = self._wait_for_packet(trial)
-        if isinstance(packet, EpisodeInterruption):
-            return packet
-        if packet is not None:
-            self._obs = self._parse_observation(packet)
+        trial.actions.append(_eef52(action).tolist())
+        if len(trial.actions) < self.action_horizon:
             return StepResult(
-                self._obs, info=self.info, executed_steps=self.action_horizon)
+                trial.observation, info=self.info, executed_steps=0)
 
-        code = self._stop_trial()
-        if code != 0 or not self._lb.attempt_complete(trial.attempt):
-            return self._interruption(trial, f'exit_code={code}')
-        return self._completed_trial(trial)
+        body = json.dumps({'actions': trial.actions}).encode()
+        trial.actions.clear()
+        with self._condition:
+            trial.reply.set_result((200, body))
+
+        return self._next_transition(trial)
 
     def _completed_trial(self, trial: _TrialBridge) -> StepResult:
         from PIL import Image
