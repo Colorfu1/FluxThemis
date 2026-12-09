@@ -180,8 +180,8 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             ``handson-eval-v1`` runs; ``3`` for faster development subsets).
         max_attempts: Maximum non-interrupted attempts per candidate before
             failing the evaluation run.
-        native_timeout_s: Maximum seconds to wait for a native HTTP request or
-            process exit before terminating a stalled evaluator.
+        native_timeout_s: Maximum wait for a native transition. On reset the
+            previous evaluator's exit and the first observation share it.
         allow_dirty_evaluator: Allow running against a modified HandsOn tree
             for local debugging (never valid for leaderboard submission).
         render_device_map: Optional mapping from CUDA device token to physical
@@ -451,7 +451,8 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         """Return selected ``handson-eval-v1`` tasks in canonical order."""
         return [TaskSpec(task) for task in self._plans]
 
-    def _lock_candidate(self, files: ExitStack, task_id: str, candidate: int):
+    def _lock_candidate(self, files: ExitStack, task_id: str, candidate: int,
+                        deadline: float):
         folder = self._lb.trial_dir(self.output_dir, task_id, candidate)
         parts = ('trials', task_id, f'{candidate:03d}')
         if (not re.fullmatch(r'[A-Za-z0-9_-]+', task_id)
@@ -462,27 +463,34 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             with suppress(FileExistsError):
                 os.mkdir(name, dir_fd=parent)
             parent = files.enter_context(_directory(name, parent))
-        if not os.path.samestat(os.fstat(parent), folder.stat()):
-            raise RuntimeError(
-                f'HandsOn candidate directory changed: {folder}')
         lock = os.open(
             '.fluxthemis.lock',
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
             0o600,
             dir_fd=parent)
         files.callback(os.close, lock)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f'Timed out waiting for HandsOn candidate: {folder}')
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(min(0.1, remaining))
+        if not os.path.samestat(
+                os.fstat(parent), folder.stat(follow_symlinks=False)):
             raise RuntimeError(
-                f'HandsOn candidate is already in use: {folder}') from exc
+                f'HandsOn candidate directory changed: {folder}')
         return folder, parent, lock
 
     def _prepare_candidate(
-            self, files: ExitStack, task_id: str, candidate: int,
-            seed: int) -> tuple[Path, int, int, bool] | CaseRejection:
+            self, files: ExitStack, task_id: str, candidate: int, seed: int,
+            deadline: float) -> tuple[Path, int, int, bool] | CaseRejection:
         lb = self._lb
-        folder, parent, lock = self._lock_candidate(files, task_id, candidate)
+        folder, parent, lock = self._lock_candidate(files, task_id, candidate,
+                                                    deadline)
         identity = dict(task=task_id, candidate=candidate, seed=seed)
         rejected_episode = None
         used = 0
@@ -504,9 +512,9 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                                 episode / 'ERROR.json')):
                 raise ValueError(
                     f'Unexpected linked HandsOn attempt data: {folder / name}')
+            state = lb.attempt_state(attempt)
             if not record.is_file():
-                if (episode / 'RESULT.json').is_file() or (
-                        episode / 'ERROR.json').is_file():
+                if state in ('complete', lb.SKIPPED):
                     superseded.append(name)
                 continue
             data = json.loads(record.read_text())
@@ -515,7 +523,6 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                     for key, value in identity.items()):
                 raise ValueError(
                     f'Mismatched HandsOn attempt receipt: {folder / name}')
-            state = lb.attempt_state(attempt)
             if state == 'complete':
                 superseded.append(name)
                 continue
@@ -530,8 +537,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             raise RuntimeError(
                 f'HandsOn {task_id} candidate {candidate:03d} exhausted '
                 f'{self.max_attempts} attempts')
-        # The native scorer chooses the first completed attempt. Keep previous
-        # receipts outside its attempt_NN namespace on replay.
+        # The first completion or native reset rejection decides the candidate.
         for old in superseded:
             os.rename(
                 old,
@@ -614,10 +620,9 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                            f'attempts ({reason}): {trial.episode}')
 
     def _next_transition(
-        self, trial: _TrialBridge
+            self, trial: _TrialBridge, deadline: float
     ) -> StepResult | CaseRejection | EpisodeInterruption:
         """Wait for the next observation, native exit or request timeout."""
-        deadline = time.monotonic() + self.native_timeout_s
         with self._condition:
             while trial.pending_req is None and trial.proc.poll() is None:
                 remaining = deadline - time.monotonic()
@@ -689,9 +694,10 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 f"{plan['max_candidates']}")
         seed = self._lb.public_seed(task.task_id, candidate)
 
+        deadline = time.monotonic() + self.native_timeout_s
         with ExitStack() as files:
             prepared = self._prepare_candidate(files, task.task_id, candidate,
-                                               seed)
+                                               seed, deadline)
             if isinstance(prepared, CaseRejection):
                 return prepared
             attempt, attempt_fd, lock, can_retry = prepared
@@ -714,7 +720,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 self._trial = trial
             files.callback(self._stop_trial, exit_override='interrupted')
             self.info = trial.info
-            first = self._next_transition(trial)
+            first = self._next_transition(trial, deadline)
             if not isinstance(first, StepResult):
                 return first
             trial.episode_fd = files.enter_context(
@@ -749,7 +755,8 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         with self._condition:
             trial.reply.set_result((200, body))
 
-        return self._next_transition(trial)
+        return self._next_transition(trial,
+                                     time.monotonic() + self.native_timeout_s)
 
     def _completed_trial(self, trial: _TrialBridge) -> StepResult:
         from PIL import Image

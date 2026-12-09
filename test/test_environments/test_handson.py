@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
@@ -276,9 +276,11 @@ def test_buffered_steps_snapshot_reused_action(rollout_environment):
     assert not (episode / 'policy_000' / 'main.mp4').exists()
 
 
-@pytest.mark.parametrize('recorded', [False, True])
+@pytest.mark.parametrize('terminal,recorded', [('RESULT.json', False),
+                                               ('RESULT.json', True),
+                                               ('ERROR.json', False)])
 def test_replay_archives_receipts_and_preserves_other_directories(
-        rollout_environment, recorded):
+        rollout_environment, terminal, recorded):
     env, _, lb = rollout_environment
     task, = env.tasks()
     case = lb.trial_dir(env.output_dir, task.task_id, 0)
@@ -287,20 +289,27 @@ def test_replay_archives_receipts_and_preserves_other_directories(
     notes.write_bytes(b'keep')
     previous = case / 'attempt_01'
     (previous / 'episode').mkdir(parents=True)
-    (previous / 'episode' / 'RESULT.json').write_bytes(b'{}')
+    payload = (b'{"error":"RecordingOriginStabilityError(unstable)"}'
+               if terminal == 'ERROR.json' else b'{}')
+    (previous / 'episode' / terminal).write_bytes(payload)
     if recorded:
         (previous / 'ATTEMPT.json').write_bytes(b'{"exit_code":0}')
+    failed = case / 'attempt_02'
+    error = failed / 'episode' / 'ERROR.json'
+    error.parent.mkdir(parents=True)
+    error.write_bytes(b'{"error":"ordinary failure"}')
 
     _, info = env.reset(
         task, 0, environment_seed=None, environment_case_index=0)
     current = Path(info['native_output']).parent
     archived, = case.glob('superseded-attempt_01-*')
-    assert (archived / 'episode' / 'RESULT.json').read_bytes() == b'{}'
+    assert (archived / 'episode' / terminal).read_bytes() == payload
     assert (archived / 'ATTEMPT.json').exists() == recorded
     assert notes.read_bytes() == b'keep'
-    assert current.name == 'attempt_02'
+    assert error.read_bytes() == b'{"error":"ordinary failure"}'
+    assert current.name == 'attempt_03'
     assert lb.attempt_dirs(env.output_dir, task.task_id,
-                           0) == [notes.parent, current]
+                           0) == [notes.parent, failed, current]
 
 
 def test_candidate_lock_covers_the_active_trial(rollout_environment):
@@ -309,16 +318,23 @@ def test_candidate_lock_covers_the_active_trial(rollout_environment):
     args = dict(environment_seed=None, environment_case_index=0)
     _, info = env.reset(task, 0, **args)
     episode = Path(info['native_output'])
-    peer = handson.HandsOnEnvironment(output_dir=env.output_dir)
+    peer = handson.HandsOnEnvironment(
+        output_dir=env.output_dir, native_timeout_s=0.1)
     peer.setup()
     try:
-        with pytest.raises(RuntimeError, match='already in use'):
+        with pytest.raises(
+                TimeoutError, match='waiting for HandsOn candidate'):
             peer.reset(task, 0, **args)
         assert lb.attempt_dirs(env.output_dir, task.task_id,
                                0) == [episode.parent]
-        env.close()
+        peer.native_timeout_s = env.native_timeout_s
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(peer.reset, task, 0, **args)
+            done, _ = wait([waiting], timeout=0.1)
+            assert not done
+            env.close()
+            _, next_info = waiting.result(timeout=peer.native_timeout_s)
         assert (episode / 'scene-cache' / 'converted' / 'scene.usd').is_file()
-        _, next_info = peer.reset(task, 0, **args)
         assert Path(next_info['native_output']).parent != episode.parent
     finally:
         peer.close()
