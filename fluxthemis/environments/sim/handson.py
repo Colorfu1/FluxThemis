@@ -7,22 +7,23 @@ import io
 import json
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import warnings
 from collections.abc import Mapping, Sequence
 from concurrent.futures import Future
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 
@@ -87,6 +88,46 @@ def _eef52(value: Any) -> np.ndarray:
     return vector
 
 
+@contextmanager
+def _directory(name, parent_fd=None):
+    """Pin a real directory without following a symbolic link at this entry."""
+    fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+    try:
+        if parent_fd is not None and _mount_id(fd) != _mount_id(parent_fd):
+            raise OSError(f'Unexpected HandsOn mount point at {name!r}')
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _mount_id(fd: int) -> str:
+    # Linux mount IDs distinguish bind mounts on the same device as well.
+    with open(f'/proc/self/fdinfo/{fd}') as info:
+        for line in info:
+            if line.startswith('mnt_id:'):
+                return line.split()[1]
+    raise OSError('Cannot identify the HandsOn output mount')
+
+
+def _remove_cache_tree(parent_fd: int, name: str,
+                       expected: os.stat_result) -> None:
+    with _directory(name, parent_fd) as fd:
+        if not os.path.samestat(os.fstat(fd), expected):
+            raise OSError(f'HandsOn cache directory was replaced: {name!r}')
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    _remove_cache_tree(fd, entry.name,
+                                       entry.stat(follow_symlinks=False))
+                else:
+                    os.unlink(entry.name, dir_fd=fd)
+        if not os.path.samestat(
+                expected, os.stat(
+                    name, dir_fd=parent_fd, follow_symlinks=False)):
+            raise OSError(f'HandsOn cache directory was replaced: {name!r}')
+        os.rmdir(name, dir_fd=parent_fd)
+
+
 @dataclass
 class _TrialBridge:
     """Thread-safe handoff between one native trial and ``reset``/``step``."""
@@ -96,6 +137,7 @@ class _TrialBridge:
     candidate: int
     seed: int
     attempt: Path
+    attempt_fd: int
     can_retry: bool
     proc: subprocess.Popen
     started: float = field(default_factory=time.monotonic)
@@ -104,6 +146,8 @@ class _TrialBridge:
     reply: Future[tuple[int, bytes]] | None = None
     observation: dict[str, Any] = field(default_factory=dict)
     actions: list[list[float]] = field(default_factory=list)
+    episode_fd: int | None = None
+    cache_fd: int | None = None
 
     @property
     def episode(self) -> Path:
@@ -194,6 +238,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         self._evaluator_commit: str | None = None
         self._first_commit: str | None = None
         self._resources = ExitStack()
+        self._candidate_files = ExitStack()
         self._policy_args: list[str] = []
 
         self._condition = threading.Condition()
@@ -360,6 +405,8 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 self._respond(*predict(self.rfile.read(length)))
 
         with ExitStack() as stack:
+            self._output_fd = stack.enter_context(
+                _directory(self.output_dir.resolve(strict=True)))
             metadata_file = stack.enter_context(
                 tempfile.NamedTemporaryFile(suffix='.json'))
             metadata_file.write(metadata)
@@ -404,41 +451,111 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         """Return selected ``handson-eval-v1`` tasks in canonical order."""
         return [TaskSpec(task) for task in self._plans]
 
-    def _prepare_candidate(self, task_id: str, candidate: int,
-                           seed: int) -> tuple[Path, bool] | CaseRejection:
+    def _lock_candidate(self, files: ExitStack, task_id: str, candidate: int):
+        folder = self._lb.trial_dir(self.output_dir, task_id, candidate)
+        parts = ('trials', task_id, f'{candidate:03d}')
+        if (not re.fullmatch(r'[A-Za-z0-9_-]+', task_id)
+                or folder.relative_to(self.output_dir).parts != parts):
+            raise ValueError(f'Unexpected HandsOn candidate path: {folder}')
+        parent = self._output_fd
+        for name in parts:
+            with suppress(FileExistsError):
+                os.mkdir(name, dir_fd=parent)
+            parent = files.enter_context(_directory(name, parent))
+        if not os.path.samestat(os.fstat(parent), folder.stat()):
+            raise RuntimeError(
+                f'HandsOn candidate directory changed: {folder}')
+        lock = os.open(
+            '.fluxthemis.lock',
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=parent)
+        files.callback(os.close, lock)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f'HandsOn candidate is already in use: {folder}') from exc
+        return folder, parent, lock
+
+    def _prepare_candidate(
+            self, files: ExitStack, task_id: str, candidate: int,
+            seed: int) -> tuple[Path, int, int, bool] | CaseRejection:
         lb = self._lb
-        folder = lb.trial_dir(self.output_dir, task_id, candidate)
+        folder, parent, lock = self._lock_candidate(files, task_id, candidate)
+        identity = dict(task=task_id, candidate=candidate, seed=seed)
+        rejected_episode = None
         used = 0
-        for attempt in lb.attempt_dirs(self.output_dir, task_id, candidate):
+        superseded = []
+        names = sorted(
+            name for name in os.listdir(parent)
+            if re.fullmatch(r'attempt_[0-9]{2}', name))
+        for name in names:
+            attempt = Path(f'/proc/self/fd/{parent}') / name
+            if attempt.is_symlink():
+                raise ValueError(
+                    f'Unexpected HandsOn attempt symlink: {folder / name}')
+            if not attempt.is_dir():
+                continue
             record = attempt / 'ATTEMPT.json'
-            state = lb.attempt_state(attempt) if record.is_file() else None
-            if state in (None, 'complete'):
-                # Recreate attempts left before coordinator acknowledgement.
-                shutil.rmtree(attempt)
+            episode = attempt / 'episode'
+            if any(path.is_symlink()
+                   for path in (record, episode, episode / 'RESULT.json',
+                                episode / 'ERROR.json')):
+                raise ValueError(
+                    f'Unexpected linked HandsOn attempt data: {folder / name}')
+            if not record.is_file():
+                if (episode / 'RESULT.json').is_file() or (
+                        episode / 'ERROR.json').is_file():
+                    superseded.append(name)
+                continue
+            data = json.loads(record.read_text())
+            if not isinstance(data, dict) or any(
+                    data.get(key, value) != value
+                    for key, value in identity.items()):
+                raise ValueError(
+                    f'Mismatched HandsOn attempt receipt: {folder / name}')
+            state = lb.attempt_state(attempt)
+            if state == 'complete':
+                superseded.append(name)
                 continue
             if state == lb.SKIPPED:
-                return CaseRejection({
-                    'task': task_id,
-                    'candidate': candidate,
-                    'public_seed': seed,
-                    'reason': state,
-                    'native_output': str(attempt / 'episode'),
-                })
-            data = json.loads(record.read_text())
+                rejected_episode = folder / name / 'episode'
+                break
             commit = data.get('evaluator_commit') or self._first_commit
             if (data.get('exit_code') != 'interrupted'
                     and commit == self._evaluator_commit):
                 used += 1
-        if used >= self.max_attempts:
+        if rejected_episode is None and used >= self.max_attempts:
             raise RuntimeError(
                 f'HandsOn {task_id} candidate {candidate:03d} exhausted '
                 f'{self.max_attempts} attempts')
-        index = 0
-        while (folder / f'attempt_{index:02d}').exists():
-            index += 1
-        attempt = folder / f'attempt_{index:02d}'
-        attempt.mkdir(parents=True, exist_ok=False)
-        return attempt, used + 1 < self.max_attempts
+        # The native scorer chooses the first completed attempt. Keep previous
+        # receipts outside its attempt_NN namespace on replay.
+        for old in superseded:
+            os.rename(
+                old,
+                f'superseded-{old}-{uuid4().hex}',
+                src_dir_fd=parent,
+                dst_dir_fd=parent)
+        if rejected_episode is not None:
+            return CaseRejection({
+                'task': task_id,
+                'candidate': candidate,
+                'public_seed': seed,
+                'reason': lb.SKIPPED,
+                'native_output': str(rejected_episode),
+            })
+        available = (f'attempt_{i:02d}' for i in range(100))
+        name = next((n for n in available if n not in names), None)
+        if name is None:
+            if not superseded:
+                raise RuntimeError(
+                    f'No available native attempt number in {folder}')
+            name = superseded[0]
+        os.mkdir(name, dir_fd=parent)
+        fd = files.enter_context(_directory(name, parent))
+        return folder / name, fd, lock, used + 1 < self.max_attempts
 
     def _build_command(
             self, task_id: str, seed: int,
@@ -475,11 +592,8 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 with suppress(ProcessLookupError):
                     os.killpg(trial.proc.pid, signal.SIGKILL)
         code = trial.proc.wait()
-        cache = trial.episode / 'scene-cache'
-        if cache.is_dir() and self._lb.attempt_complete(trial.attempt):
-            shutil.rmtree(cache)
         atomic_json(
-            trial.attempt / 'ATTEMPT.json',
+            Path(f'/proc/self/fd/{trial.attempt_fd}') / 'ATTEMPT.json',
             dict(
                 task=trial.task_id,
                 candidate=trial.candidate,
@@ -557,7 +671,9 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                dict[str, Any]] | CaseRejection | EpisodeInterruption:
         """Launch the candidate trial and return its initial observation."""
         del environment_seed
-        self._stop_trial(exit_override='interrupted')
+        if not self._policy_args:
+            raise RuntimeError('HandsOn requires setup() before reset()')
+        self._candidate_files.close()
         self.info = {}
 
         plan = self._plans.get(task.task_id)
@@ -573,29 +689,48 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
                 f"{plan['max_candidates']}")
         seed = self._lb.public_seed(task.task_id, candidate)
 
-        prepared = self._prepare_candidate(task.task_id, candidate, seed)
-        if isinstance(prepared, CaseRejection):
-            return prepared
-        attempt, can_retry = prepared
-        episode_dir = attempt / 'episode'
-        cmd, env = self._build_command(task.task_id, seed, episode_dir)
-        with self._condition, (attempt / 'console.txt').open('w') as console:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=console,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-            )
-            trial = _TrialBridge(task.task_id, episode_index, candidate, seed,
-                                 attempt, can_retry, proc)
-            self._trial = trial
-
-        self.info = trial.info
-        first = self._next_transition(trial)
-        if isinstance(first, StepResult):
+        with ExitStack() as files:
+            prepared = self._prepare_candidate(files, task.task_id, candidate,
+                                               seed)
+            if isinstance(prepared, CaseRejection):
+                return prepared
+            attempt, attempt_fd, lock, can_retry = prepared
+            cmd, env = self._build_command(task.task_id, seed,
+                                           attempt / 'episode')
+            console_path = Path(f'/proc/self/fd/{attempt_fd}') / 'console.txt'
+            with self._condition, console_path.open('x') as console:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=console,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    # Keep the claim while the native supervisor is alive.
+                    pass_fds=(lock, ),
+                    start_new_session=True,
+                )
+                trial = _TrialBridge(task.task_id, episode_index, candidate,
+                                     seed, attempt, attempt_fd, can_retry,
+                                     proc)
+                self._trial = trial
+            files.callback(self._stop_trial, exit_override='interrupted')
+            self.info = trial.info
+            first = self._next_transition(trial)
+            if not isinstance(first, StepResult):
+                return first
+            trial.episode_fd = files.enter_context(
+                _directory('episode', attempt_fd))
+            try:
+                trial.cache_fd = files.enter_context(
+                    _directory('scene-cache', trial.episode_fd))
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                warnings.warn(
+                    f'Keeping HandsOn scene cache at {trial.episode}: {exc}',
+                    RuntimeWarning,
+                    stacklevel=2)
+            self._candidate_files = files.pop_all()
             return first.observation, self.info.copy()
-        return first
 
     def step(self,
              action: Any) -> StepResult | CaseRejection | EpisodeInterruption:
@@ -620,9 +755,17 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         from PIL import Image
 
         episode_dir = trial.episode
+        if trial.episode_fd is None or not os.path.samestat(
+                os.fstat(trial.episode_fd),
+                episode_dir.stat(follow_symlinks=False)):
+            raise RuntimeError(
+                f'HandsOn episode directory changed: {episode_dir}')
         row = self._lb.collect_row(self.output_dir, self._plans[trial.task_id],
                                    trial.episode_index, trial.candidate)
-        result = json.loads((episode_dir / 'RESULT.json').read_text())
+        receipt = episode_dir / 'RESULT.json'
+        if receipt.is_symlink() or row['scored_attempt'] != trial.attempt.name:
+            raise ValueError(f'Unexpected HandsOn result for {trial.attempt}')
+        result = json.loads(receipt.read_text())
         steps = result.get('steps')
         low = trial.request_index * self.action_horizon
         if type(steps
@@ -646,7 +789,7 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
         if row['status'] != 'scored':
             self.info['native_trial_reason'] = row['reason']
         timeout = reason in ('native_horizon', 'native_truncated')
-        return StepResult(
+        transition = StepResult(
             observation,
             reward=float(result['native_return']['reward']),
             terminated=not timeout,
@@ -655,30 +798,55 @@ class HandsOnEnvironment(SingleEnvironmentAdapter):
             info=self.info,
             executed_steps=steps - low,
         )
+        self._finish_artifacts(trial, scored=row['status'] == 'scored')
+        return transition
+
+    def _finish_artifacts(self, trial: _TrialBridge, *, scored: bool) -> None:
+        """Apply retention only inside this worker's original attempt."""
+        videos = []
+        episode = trial.episode_fd
+        assert episode is not None
+        try:
+            with suppress(FileNotFoundError), _directory(
+                    'policy_000', episode) as policy:
+                for name in sorted(os.listdir(policy)):
+                    if name.endswith('.mp4'):
+                        if self.keep_videos:
+                            videos.append(
+                                str(trial.episode / 'policy_000' / name))
+                        else:
+                            os.unlink(name, dir_fd=policy)
+            if scored and trial.cache_fd is not None:
+                with suppress(FileNotFoundError):
+                    _remove_cache_tree(episode, 'scene-cache',
+                                       os.fstat(trial.cache_fd))
+        except OSError as exc:
+            warnings.warn(
+                f'Skipped HandsOn cleanup at {trial.episode}: {exc}',
+                RuntimeWarning,
+                stacklevel=2)
+        if self.keep_videos:
+            self.info['video_paths'] = videos
 
     def finalize_episode(self, slot: int, *, success: bool,
                          termination_reason: str) -> dict[str, Any]:
-        """Reap any interrupted child and handle native MP4 retention."""
+        """Release the candidate and report retained native videos."""
         del success
         self._require_slot(slot)
-        self._stop_trial(exit_override='interrupted')
+        self._candidate_files.close()
         if termination_reason in ('case_rejected', 'interrupted'):
             return {}
         if 'native_trial_status' not in self.info:
             raise RuntimeError('No validated HandsOn result: '
                                f"{self.info.get('native_output')}")
-        episode_dir = Path(self.info['native_output'])
-        videos = sorted((episode_dir / 'policy_000').glob('*.mp4'))
         if self.keep_videos:
-            return {'video_paths': [str(p) for p in videos]}
-        for video in videos:
-            video.unlink()
+            return {'video_paths': self.info['video_paths']}
         return {}
 
     def close(self) -> None:
         """Stop any running evaluator subprocess and shut down HTTP."""
         try:
-            self._stop_trial(exit_override='interrupted')
+            self._candidate_files.close()
         finally:
             self._resources.close()
             self._policy_args.clear()

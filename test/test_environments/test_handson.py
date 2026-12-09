@@ -50,7 +50,8 @@ def _install_fake_handson(monkeypatch, tasks=('t24_place_ball_in_bowl', )):
         return run / 'trials' / task / f'{candidate:03d}'
 
     def attempt_dirs(run, task, candidate):
-        return sorted(trial_dir(run, task, candidate).glob('attempt_*'))
+        return sorted(
+            trial_dir(run, task, candidate).glob('attempt_[0-9][0-9]'))
 
     def attempt_state(attempt):
         episode = attempt / 'episode'
@@ -58,7 +59,7 @@ def _install_fake_handson(monkeypatch, tasks=('t24_place_ball_in_bowl', )):
             return 'complete'
         error = episode / 'ERROR.json'
         message = error.read_text() if error.is_file() else ''
-        if 'RecordingOriginStabilityError' in message:
+        if 'RecordingOriginStabilityError(' in message:
             return 'reset_rejected'
         return 'error'
 
@@ -73,7 +74,9 @@ def _install_fake_handson(monkeypatch, tasks=('t24_place_ball_in_bowl', )):
         attempt_dirs=attempt_dirs,
         attempt_state=attempt_state,
         attempt_complete=lambda attempt: attempt_state(attempt) == 'complete',
-        collect_row=Mock(return_value=dict(status='scored', success=True)),
+        collect_row=Mock(
+            return_value=dict(
+                status='scored', success=True, scored_attempt='attempt_00')),
         score=Mock(),
     )
 
@@ -130,7 +133,9 @@ def _native_rollout():
         assert json.load(response) == json.loads(
             Path(opts['--policy-metadata']).read_text())
     output.mkdir(parents=True)
-    (output / 'scene-cache').mkdir()
+    converted = output / 'scene-cache' / 'converted'
+    converted.mkdir(parents=True)
+    (converted / 'scene.usd').write_bytes(b'fixture')
     (output / 'policy_000').mkdir()
     (output / 'policy_000' / 'main.mp4').write_bytes(b'mp4')
     images = {
@@ -196,7 +201,7 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch,
                                                       receipt_error):
     env, cfg, lb = rollout_environment
     if receipt_error:
-        lb.collect_row.return_value = dict(
+        lb.collect_row.return_value.update(
             status='invalid', success=None, reason=receipt_error)
     assert (env.output_dir / 'SUITE.json').is_file()
     assert (env.output_dir / 'MANIFEST.jsonl').is_file()
@@ -252,11 +257,12 @@ def test_handson_rollout_across_chunks_and_early_stop(monkeypatch,
     np.testing.assert_allclose(native[0, :3], 0, atol=1e-7)
     assert json.loads(
         (episode.parent / 'ATTEMPT.json').read_text())['exit_code'] == 0
-    assert not (episode / 'scene-cache').exists()
+    assert (episode / 'scene-cache').exists() is (receipt_error is not None)
 
 
 def test_buffered_steps_snapshot_reused_action(rollout_environment):
     env, _, _ = rollout_environment
+    env.configure_video_recording(False, None)
     task, = env.tasks()
     _, info = env.reset(
         task, 0, environment_seed=None, environment_case_index=0)
@@ -264,8 +270,136 @@ def test_buffered_steps_snapshot_reused_action(rollout_environment):
     for index in range(32):
         action.fill(index)
         env.step(action)
-    executed = np.load(Path(info['native_output']) / 'executed.npy')
+    episode = Path(info['native_output'])
+    executed = np.load(episode / 'executed.npy')
     np.testing.assert_array_equal(executed[:, 0], np.arange(21))
+    assert not (episode / 'policy_000' / 'main.mp4').exists()
+
+
+@pytest.mark.parametrize('recorded', [False, True])
+def test_replay_archives_receipts_and_preserves_other_directories(
+        rollout_environment, recorded):
+    env, _, lb = rollout_environment
+    task, = env.tasks()
+    case = lb.trial_dir(env.output_dir, task.task_id, 0)
+    notes = case / 'attempt_00' / 'notes'
+    notes.parent.mkdir(parents=True)
+    notes.write_bytes(b'keep')
+    previous = case / 'attempt_01'
+    (previous / 'episode').mkdir(parents=True)
+    (previous / 'episode' / 'RESULT.json').write_bytes(b'{}')
+    if recorded:
+        (previous / 'ATTEMPT.json').write_bytes(b'{"exit_code":0}')
+
+    _, info = env.reset(
+        task, 0, environment_seed=None, environment_case_index=0)
+    current = Path(info['native_output']).parent
+    archived, = case.glob('superseded-attempt_01-*')
+    assert (archived / 'episode' / 'RESULT.json').read_bytes() == b'{}'
+    assert (archived / 'ATTEMPT.json').exists() == recorded
+    assert notes.read_bytes() == b'keep'
+    assert current.name == 'attempt_02'
+    assert lb.attempt_dirs(env.output_dir, task.task_id,
+                           0) == [notes.parent, current]
+
+
+def test_candidate_lock_covers_the_active_trial(rollout_environment):
+    env, _, lb = rollout_environment
+    task, = env.tasks()
+    args = dict(environment_seed=None, environment_case_index=0)
+    _, info = env.reset(task, 0, **args)
+    episode = Path(info['native_output'])
+    peer = handson.HandsOnEnvironment(output_dir=env.output_dir)
+    peer.setup()
+    try:
+        with pytest.raises(RuntimeError, match='already in use'):
+            peer.reset(task, 0, **args)
+        assert lb.attempt_dirs(env.output_dir, task.task_id,
+                               0) == [episode.parent]
+        env.close()
+        assert (episode / 'scene-cache' / 'converted' / 'scene.usd').is_file()
+        _, next_info = peer.reset(task, 0, **args)
+        assert Path(next_info['native_output']).parent != episode.parent
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize('receipt_candidate', [0, 1])
+def test_replay_checks_receipts_before_archiving(rollout_environment,
+                                                 receipt_candidate):
+    env, _, lb = rollout_environment
+    task, = env.tasks()
+    case = lb.trial_dir(env.output_dir, task.task_id, 0)
+    prior = case / 'attempt_00' / 'episode' / 'RESULT.json'
+    prior.parent.mkdir(parents=True)
+    prior.write_bytes(b'{}')
+    rejected = case / 'attempt_01'
+    (rejected / 'episode').mkdir(parents=True)
+    (rejected / 'episode' / 'ERROR.json'
+     ).write_text('{"error":"RecordingOriginStabilityError(unstable)"}')
+    (rejected / 'ATTEMPT.json').write_text(
+        json.dumps(dict(candidate=receipt_candidate)))
+    args = dict(environment_seed=None, environment_case_index=0)
+    if receipt_candidate == 0:
+        result = env.reset(task, 0, **args)
+        assert isinstance(result, CaseRejection)
+        assert lb.attempt_dirs(env.output_dir, task.task_id, 0) == [rejected]
+        archive, = case.glob('superseded-attempt_00-*')
+        assert (archive / 'episode' / prior.name).read_bytes() == b'{}'
+    else:
+        with pytest.raises(ValueError, match='Mismatched HandsOn attempt'):
+            env.reset(task, 0, **args)
+        assert prior.read_bytes() == b'{}'
+
+
+def test_candidate_rejects_linked_layout(rollout_environment, tmp_path):
+    env, _, _ = rollout_environment
+    task, = env.tasks()
+    other = tmp_path / 'other'
+    other.mkdir()
+    (env.output_dir / 'trials').symlink_to(other, target_is_directory=True)
+    with pytest.raises(OSError):
+        env.reset(task, 0, environment_seed=None, environment_case_index=0)
+    assert list(other.iterdir()) == []
+
+
+@pytest.mark.parametrize('change', ['replacement', 'symlink', 'mount'])
+def test_cache_cleanup_preserves_unowned_data(rollout_environment, monkeypatch,
+                                              change):
+    env, _, _ = rollout_environment
+    task, = env.tasks()
+    _, info = env.reset(
+        task, 0, environment_seed=None, environment_case_index=0)
+    episode = Path(info['native_output'])
+    cache = episode / 'scene-cache'
+    original = episode / 'original'
+    if change == 'mount':
+        # Model a separate mount on the same device without mount privileges.
+        marker = cache / 'converted' / 'scene.usd'
+        directory = marker.parent.stat()
+        mount_id = handson._mount_id
+
+        def mount(fd):
+            return 'other' if os.path.samestat(os.fstat(fd),
+                                               directory) else mount_id(fd)
+
+        monkeypatch.setattr(handson, '_mount_id', mount)
+    else:
+        cache.rename(original)
+        if change == 'symlink':
+            cache.symlink_to(original, target_is_directory=True)
+        else:
+            cache.mkdir()
+        marker = cache / 'keep'
+        marker.write_bytes(b'keep')
+
+    with pytest.warns(RuntimeWarning, match='Skipped HandsOn cleanup'):
+        for _ in range(32):
+            result = env.step(np.zeros(52, dtype=np.float32))
+    assert result.info['native_trial_status'] == 'scored'
+    assert marker.is_file()
+    assert json.loads(
+        (episode.parent / 'ATTEMPT.json').read_text())['exit_code'] == 0
 
 
 @pytest.mark.parametrize('failure,message,exit_code', [

@@ -56,7 +56,10 @@ bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full
 - To enable resume, set `model.result_dir` to the service directory containing
   `model_identity.json` before the first run. Use `--resume <previous_run_dir>`
   with the same evaluation settings to continue in the original native
-  suite directory.
+  suite directory. When a candidate needs replay, its previous terminal
+  receipts are preserved under `superseded-attempt_*` in that candidate's
+  directory. Interrupted trials and trials with invalid receipts retain their
+  scene cache for inspection.
 - Multiple simulator GPUs can be listed in `simulator.gpu_ids`; each worker
   routes Vulkan rendering to its assigned physical GPU and coordinates
   candidate trials into `<run_dir>/native`.
