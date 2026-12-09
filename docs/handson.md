@@ -56,8 +56,10 @@ bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full
 - To enable resume, set `model.result_dir` to the service directory containing
   `model_identity.json` before the first run. Use `--resume <previous_run_dir>`
   with the same evaluation settings to continue in the original native
-  suite directory. A retry waits for the previous native process for that
-  candidate. Earlier completed attempts and reset rejections without an
+  suite directory. Leave `environment.output_dir` unset or set it to that
+  original directory; changing it during resume is rejected. A retry waits
+  for the previous native process for that candidate. Earlier completed
+  attempts and reset rejections without an
   `ATTEMPT.json` receipt move to `superseded-attempt_*` in the candidate
   directory. Ordinary errors and partial attempts stay in place. Interrupted
   trials and trials with invalid receipts retain their scene cache.
@@ -67,15 +69,30 @@ bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full
 
 ### Development subsets (`s1` and `s2`)
 
-Faster 3-pass development subsets are expressed directly via `--cfg-options`
-(these write `DEV_SUITE.json` instead of `SUITE.json` and are not leaderboard
-submissions):
+Use `--full` with `--cfg-options` for development subsets so `remote.yaml`
+does not override their task selection and quotas with its single-episode
+defaults. The 3-pass subsets write `DEV_SUITE.json` instead of `SUITE.json`
+and are not leaderboard submissions.
 
-| Preset | Tasks | Trials / task | Episodes | Render passes / view | `--cfg-options` |
-| --- | --- | ---: | ---: | --- | --- |
-| `s1` | 10 Core tasks (`t03`, `t05`, `t09`, `t10`, `t14`, `t16`, `t21`, `t24`, `t32`, `t35`) | 20 | 200 | 3 | `themis.evaluation.episodes_per_task=20 themis.evaluation.environment.suite=s1 themis.evaluation.environment.renders_per_view=3` |
-| `s2` | Core-50 | 20 | 1,000 | 3 | `themis.evaluation.episodes_per_task=20 themis.evaluation.environment.suite=core themis.evaluation.environment.renders_per_view=3` |
-| `s4` (default) | Core-50 + Transfer-16 | 100 / 50 | 5,800 | 6 (official) | *(none)* |
+| Preset | Tasks | Trials / task | Episodes | Render passes / view |
+| --- | --- | ---: | ---: | --- |
+| `s1` | 10 Core tasks (`t03`, `t05`, `t09`, `t10`, `t14`, `t16`, `t21`, `t24`, `t32`, `t35`) | 20 | 200 | 3 |
+| `s2` | Core-50 | 20 | 1,000 | 3 |
+| `s4` (`--full` defaults) | Core-50 + Transfer-16 | 100 / 50 | 5,800 | 6 (official) |
+
+```bash
+# S1: 200 trials across 10 Core tasks
+bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full \
+  --cfg-options themis.evaluation.episodes_per_task=20 \
+  themis.evaluation.environment.suite=s1 \
+  themis.evaluation.environment.renders_per_view=3
+
+# S2: 1,000 trials across all 50 Core tasks
+bash scripts/run_evaluation.sh --config configs/handson/remote.yaml --full \
+  --cfg-options themis.evaluation.episodes_per_task=20 \
+  themis.evaluation.environment.suite=core \
+  themis.evaluation.environment.renders_per_view=3
+```
 
 ## 3. Packaging and verifying a leaderboard submission
 

@@ -150,15 +150,21 @@ def test_smoke_episode_count_uses_environment_capacity(monkeypatch, capacity):
         'put_bottles_into_dustbin'] == plan['local']['episodes']
 
 
-@pytest.mark.parametrize('capacity,legacy_handson', [(1, False), (2, False),
-                                                     (1, True)])
+@pytest.mark.parametrize('capacity,legacy_handson,native_output', [
+    (1, False, None),
+    (2, False, None),
+    (1, True, None),
+    (1, True, 'same'),
+    (1, True, 'different'),
+])
 def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume,
-                                               legacy_handson):
+                                               legacy_handson, native_output):
     source = tmp_path / 'stopped_run'
     source.mkdir()
     cfg = _config(capacity)
     if legacy_handson:
-        cfg.themis.evaluation.environment = dict(type='HandsOnEnvironment')
+        cfg.themis.evaluation.environment = dict(
+            type='HandsOnEnvironment', output_dir=str(source / 'native'))
     snapshot = source / 'config_snapshot.py'
     cfg.dump(str(snapshot))
     local = dict(task='task', episodes=2)
@@ -203,11 +209,22 @@ def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume,
         json.dumps(row) + '\n' for row in rows))
     if legacy_handson:
         cfg.themis.evaluation.evaluator.type = 'HandsOnSuccessRateEvaluator'
+        cfg.themis.evaluation.environment.pop('output_dir')
+        if native_output is not None:
+            directory = (
+                source / 'native' if native_output == 'same' else tmp_path /
+                'empty_native')
+            cfg.themis.evaluation.environment.output_dir = str(directory)
     settings = dict(
         config=cfg,
         local=local,
         simulator_workers=1,
         output_root=str(tmp_path))
+    if native_output == 'different':
+        with pytest.raises(ValueError, match='HandsOn resume.*output_dir'):
+            resume.prepare_resume(source, settings)
+        assert not list(tmp_path.glob('evaluation_resume_*'))
+        return
     plan, lock = resume.prepare_resume(source, settings)
     try:
         bundle = resume.recovery.read_bundle(
@@ -219,6 +236,8 @@ def test_prepare_resume_preserves_slot_results(tmp_path, capacity, resume,
             frozen = Config.fromfile(Path(plan['local']['frozen_config']))
             evaluator = frozen.themis.evaluation.evaluator
             assert evaluator.type == 'HandsOnSuccessRateEvaluator'
+            assert frozen.themis.evaluation.environment.output_dir == str(
+                source / 'native')
         assert [job['policy_seed'] for job in bundle['jobs']] == [7, 8]
         assert [job['environment_case_index']
                 for job in bundle['jobs']] == [0, 1]

@@ -190,6 +190,13 @@ def prepare_resume(source, settings):
         current = settings['config'].themis.evaluation
         previous = frozen.themis.evaluation
         if previous.environment.type == 'HandsOnEnvironment':
+            requested_output = current.environment.get('output_dir')
+            native_output = previous.environment.get('output_dir')
+            if requested_output and (not native_output
+                                     or Path(requested_output).resolve()
+                                     != Path(native_output).resolve()):
+                raise ValueError('HandsOn resume must reuse the original '
+                                 'native output_dir')
             # Older journals counted the buffered tail of the final chunk.
             for pair in bundle['completed']:
                 end = pair['end']
@@ -223,11 +230,8 @@ def prepare_resume(source, settings):
                 elapsed_execution_s=bundle['elapsed_execution_s']),
             lineage=[*original.get('lineage', []),
                      str(source)])
-        current_env = current.environment
         destination = output / 'config_snapshot.py'
-        if current_env.type == 'HandsOnEnvironment':
-            if current_env.get('output_dir'):
-                previous.environment.output_dir = current_env.output_dir
+        if previous.environment.type == 'HandsOnEnvironment':
             frozen.dump(str(destination))
             manifest['config_sha256'] = file_hash(destination)
         else:
